@@ -102,6 +102,7 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
   client.setRequestHandler(ElicitRequestSchema, async (req) => {
     popups.push(req);
     if (mode === 'accept') return { action: 'accept', content: { authorize: true } };
+    if (mode === 'accept-string') return { action: 'accept', content: { authorize: 'Yes' } };
     return { action: 'decline', content: { authorize: false } };
   });
   try {
@@ -123,6 +124,13 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
     const d2 = JSON.parse(r2.content[0].text);
     assert.notEqual(d2.需要授权, true);
     assert.equal(popups.length, 2);
+
+    // 2b) 部分客户端把 boolean 勾选回传成字符串 "Yes"，也应视为已授权
+    mode = 'accept-string';
+    const r2b = await client.callTool({ name: 'ssh_exec', arguments: { session: 'vm', command: 'touch /tmp/p2_probe' } });
+    const d2b = JSON.parse(r2b.content[0].text);
+    assert.notEqual(d2b.需要授权, true);
+    assert.equal(popups.length, 3);
 
     // 3) 审计日志：未授权一条 + 已授权后执行失败一条（来源为弹窗）
     const auditRes = await client.callTool({ name: 'audit_tail', arguments: { limit: 20 } });

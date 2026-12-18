@@ -2,6 +2,7 @@
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { ElicitResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import iconv from 'iconv-lite';
 import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { filterSessions, findSession, loadForwards, loadSessions, maskText, publicForward, publicSession } from './sessions.js';
@@ -64,7 +65,7 @@ if (masterPassword) {
 
 const server = new McpServer({
   name: 'mobaxterm-mcp',
-  version: '1.0.0',
+  version: '1.0.1',
 });
 
 // 连接复用池 + 空闲回收 + 端口转发管理器（隧道使用独立连接，随隧道关闭而断开）
@@ -105,21 +106,41 @@ async function authorizeAction({ action, detail, userApproved }) {
   if (caps?.elicitation && typeof server.server.elicitInput === 'function') {
     let res = null;
     try {
-      res = await server.server.elicitInput({
-        message: `${action}\n${detail}\n\n是否授权执行？未勾选授权则不会执行任何操作。`,
-        requestedSchema: {
-          type: 'object',
-          properties: {
-            authorize: { type: 'boolean', title: '授权执行该操作', description: '勾选并确认后才会真正执行', default: false },
+      // 直接发原始 elicitation/create 请求（而不是 elicitInput）：部分客户端会把
+      // boolean 勾选回传成 "Yes"/"No" 字符串，SDK 内置的 schema 校验会把它判为非法并丢弃结果。
+      res = await server.server.request(
+        {
+          method: 'elicitation/create',
+          params: {
+            mode: 'form',
+            message: `${action}\n${detail}\n是否授权执行？`,
+            requestedSchema: {
+              type: 'object',
+              properties: {
+                authorize: {
+                  type: 'boolean',
+                  title: '授权执行',
+                  description: '切到 Yes 后选择 Accept 回车；否则不会执行',
+                  default: false,
+                },
+              },
+              required: ['authorize'],
+            },
           },
-          required: ['authorize'],
         },
-      });
-    } catch {
+        ElicitResultSchema,
+      );
+    } catch (err) {
+      process.stderr.write(`弹窗授权请求失败，改用对话授权兜底：${err.message}\n`);
       res = null; // 声明支持但实际调用失败 → 走兜底流程
     }
     if (res) {
-      const approved = res.action === 'accept' && res.content?.authorize === true;
+      // 不同客户端对 boolean 字段的回传形式不完全一致：可能为 true、1 或 "Yes"/"true" 等字符串
+      const raw = res.content?.authorize;
+      const affirmative = raw === true || raw === 1
+        || (typeof raw === 'string' && ['true', 'yes', 'y', '1', '是'].includes(raw.trim().toLowerCase()));
+      process.stderr.write(`弹窗授权结果：action=${res.action}, authorize=${JSON.stringify(raw)}\n`);
+      const approved = res.action === 'accept' && affirmative;
       if (approved) {
         process.stderr.write(`用户已通过弹窗授权：${action}\n`);
         return { approved: true, source: 'elicit弹窗' };

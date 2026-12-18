@@ -1,19 +1,35 @@
 {
   "name": "mobaxterm-mcp",
   "version": "1.0.0",
-  "description": "MCP server for MobaXterm sessions and SSH operations. Local-only, no telemetry.",
+  "description": "MCP server for MobaXterm sessions and SSH operations. Local-only, no telemetry. / 让 AI 助手安全操作 MobaXterm 保存的 SSH 会话",
   "repository": {
     "type": "git",
     "url": "https://github.com/slowpoke-bady/mobaxterm-mcp.git"
   },
-  "keywords": ["mcp", "mobaxterm", "ssh", "sftp"],
+  "homepage": "https://github.com/slowpoke-bady/mobaxterm-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/slowpoke-bady/mobaxterm-mcp/issues"
+  },
+  "keywords": ["mcp", "mobaxterm", "ssh", "sftp", "port-forwarding", "model-context-protocol"],
   "type": "module",
   "bin": {
     "mobaxterm-mcp": "src/index.js"
   },
+  "files": [
+    "src/",
+    "scripts/",
+    "setup-credential.mjs",
+    "backup-credential.mjs",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node src/index.js",
     "setup": "node setup-credential.mjs",
+    "backup:export": "node backup-credential.mjs export",
+    "backup:import": "node backup-credential.mjs import",
+    "lint": "node scripts/lint.mjs",
     "test": "node --test test/*.test.js"
   },
   "engines": {

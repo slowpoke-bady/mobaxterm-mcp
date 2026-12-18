@@ -49,7 +49,7 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | 模块 | 能力 |
 |---|---|
 | **会话管理** | 自动发现本机 `MobaXterm.ini`（便携版/解压版、安装包版、Mac 拷贝版均可），解析全部 SSH 会话与分组；支持按分组、协议、名称、主机、用户名、端口多条件筛选；改了会话可热重载；主机与用户名默认脱敏 |
-| **认证与凭据** | 自动检测是否需要 MobaXterm 主密码 → 本地校验 → 加密保存并自动解密会话密码；兼容 MobaXterm v25+、≤v24、旧版无主密码混淆、明文四种格式；也支持私钥 / SSH agent / 独立密码三种传统认证 |
+| **认证与凭据** | 自动检测是否需要 MobaXterm 主密码 → 本地校验 → 加密保存并自动解密会话密码；兼容 MobaXterm v25+、≤v24、旧版无主密码混淆、明文四种格式；凭据密钥可选三种存储后端（本机绑定 / 可迁移 / Windows DPAPI），支持加密备份导出与换机恢复；也支持私钥 / SSH agent / 独立密码三种传统认证 |
 | **远程执行** | `ssh_exec` 执行远程命令，带超时中断、输出上限、按字节截断不乱码；`ssh_batch_exec` 多台并发执行并逐台汇总（巡检场景），一次授权覆盖全部目标 |
 | **SFTP 文件传输** | 上传/下载支持**单文件与目录递归**、**断点续传**（按已传字节追加，完整则跳过，`resume=false` 可关）；`ssh_list` 只读列远程目录；本地路径限制在允许目录内，可再按扩展名白名单过滤（`MOBAXTERM_LOCAL_EXTENSIONS`） |
 | **连接复用** | 内置连接池（默认最多 4 条、空闲 5 分钟回收），同一会话重复调用免去重复握手；连接异常自动丢弃重建；`ssh_close` 手动关闭 |
@@ -58,7 +58,7 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | **授权机制** | 优先走 MCP 弹窗授权（elicitation）；客户端不支持弹窗时返回「需要授权」且不执行，用户对话中明确同意后才可 `userApproved=true` 执行 |
 | **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
-| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；42 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发与 MCP 端到端 |
+| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；47 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 3 系统 × Node 18/20/22 |
 
 ---
 
@@ -111,7 +111,7 @@ npm install
 npm test
 ```
 
-看到 `pass 42` 之类的输出即成功。
+看到 `pass 47` 之类的输出即成功。还可运行 `npm run lint` 做语法与禁用写法检查。
 
 > 不会用 git？直接到 GitHub 页面点 "Code" → "Download ZIP"，解压后进入目录执行 `npm install`。
 
@@ -252,6 +252,26 @@ Cline 设置里找到 "MCP Servers" → "Add Server"，填入：
 | `~/.mobaxterm-mcp/.vault.key` | 独立随机 256 位密钥（隐藏文件） |
 
 **加密强度**：256 位随机密钥 + scrypt（N=131072, r=8, p=1）派生 + AES-256-GCM 认证加密 + 本机指纹绑定。密文与密钥**分开存放**，只拿到其中一个文件无法解密；换机器后需重新设置。明文只存在于内存，不写日志、不回传工具、**不上传互联网**。
+
+**凭据存储后端（可选）**：通过环境变量 `MOBAXTERM_VAULT_BACKEND` 切换，写入时生效：
+
+| 后端 | 密钥保护方式 | 适用场景 |
+|---|---|---|
+| `machine`（默认） | 密钥 + 本机指纹派生，换机/换用户失效 | 单机日常使用，安全性最高 |
+| `portable` | 密钥不混入本机指纹，只依赖 `.vault.key` 文件 | 需要把 `~/.mobaxterm-mcp/` 目录整体拷到另一台机器使用（注意保护该目录） |
+| `dpapi`（仅 Windows） | 密钥文件 `.vault.key.dpapi` 由 Windows DPAPI 按当前用户加密 | 不想手工管理密钥文件，绑定 Windows 登录用户；换用户/换机失效 |
+
+**换机 / 重装：加密备份与恢复**（无需知道原密文，只需记得主密码对应的备份口令）：
+
+```bash
+# 旧机器：用备份口令加密导出当前主密码（口令至少 8 位，输入不回显）
+npm run backup:export -- D:/backup/moba.cred.bak.json
+
+# 新机器：先配置好 MobaXterm.ini，再恢复（自动校验能否解开本机 ini 后写入加密凭据）
+npm run backup:import -- D:/backup/moba.cred.bak.json
+```
+
+备份文件是 `scrypt + AES-256-GCM` 密文（JSON），不含任何明文密码，可安全拷贝；口令错误或文件被篡改会直接拒绝。
 
 **手动写入明文也会自动加密**：你可以直接编辑 `~/.mobaxterm-mcp/credentials.json`，写入：
 ```json
@@ -443,6 +463,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `MOBAXTERM_REVEAL_SENSITIVE` | `1` 开启明文输出（还需单次调用传 `reveal: true`） |
 | `MOBAXTERM_LOCAL_ROOTS` | SFTP 允许的本地目录（`;` 或 `:` 分隔） |
 | `MOBAXTERM_LOCAL_EXTENSIONS` | SFTP 允许的本地文件扩展名白名单（如 `.log,.txt,.json`；不设则不限制） |
+| `MOBAXTERM_VAULT_BACKEND` | 凭据密钥存储后端：`machine`（默认）/ `portable` / `dpapi`（仅 Windows） |
 
 命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。运行 `node src/index.js --help` 查看中文帮助。
 
@@ -464,6 +485,21 @@ A：能。服务跨平台，只是 MobaXterm 本身没有 Mac 版。把 ini 拷�
 
 **Q：密码会上传吗？**
 A：不会。所有解密在本地内存完成，不写日志、不回传、不打包。详见[隐私与安全](#隐私与安全)。
+
+**Q：换了电脑或重装了系统，凭据还能用吗？**
+A：默认 `machine` 后端绑定本机，直接拷文件会失效。用 `npm run backup:export` 在旧机器导出加密备份，新机器 `npm run backup:import` 恢复即可；或改用 `MOBAXTERM_VAULT_BACKEND=portable` 后重新设置主密码再整体拷贝凭据目录。
+
+### 版本兼容与排障速查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `credential_status` 显示需要主密码但未配置 | ini 中存在 `_@` 或旧版 base64 加密条目 | 调用 `setup_master_password` 或 `npm run setup` |
+| 主密码校验失败 | 密码输错（区分大小写）或 ini 中该条目不是用该主密码加密 | 在 MobaXterm 里确认能正常打开会话后重试 |
+| 设置成功但连接某会话 `AUTH_FAILED` | 该会话在 MobaXterm 中未保存密码，或密码已变更 | 在 MobaXterm 中重新连接并保存密码；或改用私钥 / Agent |
+| 提示"已尝试 N 种方式均被拒绝" | 私钥、Agent、会话密码都未通过 | 按提示检查 `~/.ssh` 私钥、`SSH_AUTH_SOCK` 或 `MOBAXTERM_SSH_PASSWORD` |
+| 换机后 `credentials.json` 解不开 | 默认 `machine` 后端绑定本机指纹 | 用 `backup:import` 恢复，或改用 `portable` 后端 |
+| `dpapi` 后端报错 | 非 Windows 平台 | 改用 `machine` 或 `portable` |
+| 找不到 ini | 便携版/自定义路径未在默认搜索范围 | 设置 `MOBAXTERM_INI_PATH` 或 `MOBAXTERM_SEARCH_PATHS` |
 
 ---
 

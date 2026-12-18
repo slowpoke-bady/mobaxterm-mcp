@@ -49,7 +49,7 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 | Module | Capability |
 |---|---|
 | **Session management** | Auto-discovers local `MobaXterm.ini` (portable/ZIP, installer, or copied-on-Mac), parses all SSH sessions and groups; filters by group, protocol, name, host, username, port; hot reload after editing sessions; hosts and usernames masked by default |
-| **Auth & credentials** | Detects whether the MobaXterm master password is needed → verifies locally → stores encrypted and decrypts session passwords automatically; supports MobaXterm v25+, ≤v24, legacy unobfuscated-password format, and plaintext; also supports private key / SSH agent / standalone password |
+| **Auth & credentials** | Detects whether the MobaXterm master password is needed → verifies locally → stores encrypted and decrypts session passwords automatically; supports MobaXterm v25+, ≤v24, legacy unobfuscated-password format, and plaintext; three key-storage backends (machine-bound / portable / Windows DPAPI) plus encrypted backup export and restore on a new machine; also supports private key / SSH agent / standalone password |
 | **Remote execution** | `ssh_exec` runs remote commands with timeout, output cap and byte-safe truncation; `ssh_batch_exec` runs concurrently across many hosts with per-host results (inspection scenario), one approval covers all targets |
 | **SFTP transfer** | Upload/download support **single files and recursive directories**, plus **resumable transfer** (appends from the transferred offset, skips completed files, disable with `resume=false`); `ssh_list` lists remote directories read-only; local paths restricted to allowed roots with an optional extension whitelist (`MOBAXTERM_LOCAL_EXTENSIONS`) |
 | **Connection reuse** | Built-in connection pool (max 4 connections, 5-minute idle eviction) avoids repeated handshakes; broken connections are dropped and re-established; `ssh_close` closes manually |
@@ -58,7 +58,7 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 | **Approval flow** | Uses MCP elicitation popup when supported; otherwise returns "approval required" without executing, and only runs with `userApproved=true` after explicit user consent in chat |
 | **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
 | **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
-| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 42 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding and MCP end-to-end |
+| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 47 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI across 3 OS × Node 18/20/22 |
 
 ---
 
@@ -107,7 +107,7 @@ npm install
 npm test
 ```
 
-You should see `pass 42`.
+You should see `pass 47`. You can also run `npm run lint` for syntax and forbidden-pattern checks.
 
 > No git? Use "Code" → "Download ZIP" on GitHub, extract, then run `npm install`.
 
@@ -244,6 +244,26 @@ If you ticked "save password" in MobaXterm, just tell this server your **MobaXte
 | `~/.mobaxterm-mcp/.vault.key` | Independent random 256-bit key (hidden file) |
 
 **Crypto**: random 256-bit key + scrypt (N=131072, r=8, p=1) + AES-256-GCM + machine fingerprint binding. Ciphertext and key are stored separately; one file alone cannot decrypt. Re-setup is required on a new machine. Plaintext exists only in memory — never logged, returned by tools, or uploaded.
+
+**Key storage backends (optional)** — choose with `MOBAXTERM_VAULT_BACKEND` when writing credentials:
+
+| Backend | Key protection | Use case |
+|---|---|---|
+| `machine` (default) | Key derived with machine fingerprint; invalid on another machine/user | Single-machine daily use, strongest binding |
+| `portable` | Key not tied to machine fingerprint; depends only on the `.vault.key` file | Copying `~/.mobaxterm-mcp/` to another machine (protect that directory) |
+| `dpapi` (Windows only) | `.vault.key.dpapi` wrapped by Windows DPAPI for the current user | No manual key file; bound to Windows login user; invalid for other users/machines |
+
+**Moving to a new machine / reinstall: encrypted backup & restore**:
+
+```bash
+# Old machine: export the master password encrypted with a backup passphrase (min 8 chars, no echo)
+npm run backup:export -- D:/backup/moba.cred.bak.json
+
+# New machine: configure MobaXterm.ini first, then restore (verifies against local ini before writing)
+npm run backup:import -- D:/backup/moba.cred.bak.json
+```
+
+The backup file is `scrypt + AES-256-GCM` ciphertext (JSON) with no plaintext password; wrong passphrase or tampering is rejected.
 
 **Plaintext auto-migration**: if you manually write `{ "masterPassword": "..." }` into `~/.mobaxterm-mcp/credentials.json`, the server detects plaintext at startup and **immediately rewrites the file as ciphertext**, then uses it. `credential_status` reports `启动时发现明文并已加密=true`. If written while the server is running, calling `credential_status` triggers migration immediately.
 
@@ -425,6 +445,7 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 | `MOBAXTERM_REVEAL_SENSITIVE` | `1` enables unmasked output (still requires `reveal: true` per call) |
 | `MOBAXTERM_LOCAL_ROOTS` | Allowed local roots for SFTP (`;` or `:` separated) |
 | `MOBAXTERM_LOCAL_EXTENSIONS` | Allowed local file extensions for SFTP (e.g. `.log,.txt,.json`; no restriction when unset) |
+| `MOBAXTERM_VAULT_BACKEND` | Credential key backend: `machine` (default) / `portable` / `dpapi` (Windows only) |
 
 CLI flags: `--ini`, `--key`, `--passphrase`, `--password`, `--agent`, `--timeout`, `--help`. Run `node src/index.js --help`.
 
@@ -446,6 +467,21 @@ A: Yes. The server is cross-platform; only MobaXterm itself has no Mac build.
 
 **Q: Are passwords uploaded?**
 A: No. Everything is decrypted locally in memory.
+
+**Q: Can I move credentials to a new machine or after a reinstall?**
+A: The default `machine` backend is bound to this machine. Run `npm run backup:export` on the old machine and `npm run backup:import` on the new one; or re-set the master password with `MOBAXTERM_VAULT_BACKEND=portable` and copy the credential directory.
+
+### Version compatibility & troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `credential_status` says master password required but not configured | ini has `_@` or legacy base64 encrypted entries | Call `setup_master_password` or run `npm run setup` |
+| Master password verification fails | Wrong password (case-sensitive) or entries were encrypted with another password | Confirm the session opens in MobaXterm, then retry |
+| Setup succeeds but one session gives `AUTH_FAILED` | No password saved for that session, or password changed | Reconnect in MobaXterm and save the password; or use a key / agent |
+| "已尝试 N 种方式均被拒绝" | Key, agent and session password all rejected | Check `~/.ssh` keys, `SSH_AUTH_SOCK`, or `MOBAXTERM_SSH_PASSWORD` |
+| Credentials unreadable after moving machines | Default `machine` backend is machine-bound | Restore with `backup:import` or use the `portable` backend |
+| `dpapi` backend errors | Not on Windows | Use `machine` or `portable` |
+| ini not found | Portable/custom path outside default search roots | Set `MOBAXTERM_INI_PATH` or `MOBAXTERM_SEARCH_PATHS` |
 
 ---
 

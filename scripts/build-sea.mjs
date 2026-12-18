@@ -59,8 +59,14 @@ try {
     format: 'cjs',
     target: 'node22',
     outfile: bundlePath,
-    // ssh2 的 cpu-features 为可选原生依赖，不存在时会自动降级为纯 JS 实现
+    // ssh2 的 cpu-features 与 sshcrypto.node 均为可选原生依赖，不存在时会自动降级为纯 JS 实现
     external: ['cpu-features'],
+    plugins: [{
+      name: 'external-node-addons',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /\.node$/ }, (args) => ({ path: args.path, external: true }));
+      },
+    }],
     logLevel: 'warning',
     banner: {
       js: '// 由 mobaxterm-mcp 构建脚本打包生成，请勿手工修改。',

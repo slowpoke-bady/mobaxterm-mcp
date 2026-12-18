@@ -1,0 +1,463 @@
+# mobaxterm-mcp
+
+> [中文](README.md) | English
+
+Let AI assistants operate the server sessions saved in your MobaXterm directly — list sessions, connect over SSH, run commands, transfer files, run batch checks, and open tunnels.
+
+One MCP server, configured once, works with WorkBuddy, Claude Code, Cursor, Cline, Claude Desktop and any other MCP client.
+
+**Fully local**: no telemetry, no data uploaded to the internet. Passwords are decrypted and used only on your machine.
+
+---
+
+## Table of Contents
+
+- [What it can do](#what-it-can-do)
+- [Feature Overview](#feature-overview)
+- [Quick Start (3 steps)](#quick-start-3-steps)
+- [Step 1: Install Node.js](#step-1-install-nodejs)
+- [Step 2: Install this server](#step-2-install-this-server)
+- [Step 3: Configure your AI client](#step-3-configure-your-ai-client)
+- [Authentication: let it connect automatically](#authentication-let-it-connect-automatically)
+- [Where is MobaXterm.ini (all install types)](#where-is-mobaxtermini-all-install-types)
+- [macOS / Linux users](#macos--linux-users)
+- [All Tools](#all-tools)
+- [Command Safety Policy](#command-safety-policy-whitelist--three-levels)
+- [Environment Variables](#environment-variables)
+- [FAQ](#faq)
+- [Privacy & Security](#privacy--security)
+
+---
+
+## What it can do
+
+Once installed, just tell your AI:
+
+- "List my server sessions"
+- "Connect to the production server and check disk space"
+- "Upload my local app.log to /tmp on the test server"
+- "Run `systemctl status nginx` on server XXX"
+- "Check uptime and disk usage across all my VMs in one batch"
+- "Forward 10.0.0.5:3306 behind the bastion to local port 13306"
+
+The AI reaches your MobaXterm sessions through this server, **reusing passwords you have already saved** — no need to type them again.
+
+---
+
+## Feature Overview
+
+| Module | Capability |
+|---|---|
+| **Session management** | Auto-discovers local `MobaXterm.ini` (portable/ZIP, installer, or copied-on-Mac), parses all SSH sessions and groups; filters by group, protocol, name, host, username, port; hot reload after editing sessions; hosts and usernames masked by default |
+| **Auth & credentials** | Detects whether the MobaXterm master password is needed → verifies locally → stores encrypted and decrypts session passwords automatically; supports MobaXterm v25+, ≤v24, legacy unobfuscated-password format, and plaintext; also supports private key / SSH agent / standalone password |
+| **Remote execution** | `ssh_exec` runs remote commands with timeout, output cap and byte-safe truncation; `ssh_batch_exec` runs concurrently across many hosts with per-host results (inspection scenario), one approval covers all targets |
+| **SFTP transfer** | Upload/download support **single files and recursive directories**; local paths restricted to allowed directories; `ssh_list` lists remote directories read-only |
+| **Connection reuse** | Built-in connection pool (max 4 connections, 5-minute idle eviction) avoids repeated handshakes; broken connections are dropped and re-established; `ssh_close` closes manually |
+| **SSH tunnels** | `ssh_forward` behaves like `ssh -L`: forwards local `127.0.0.1:port` through a session to a remote target; supports start / list / stop; closed on process exit |
+| **Command safety levels** | Whitelist-based 3 levels: read-only queries run directly; everything else (including unknown commands) requires user approval; dangerous commands are permanently denied. Multiline/heredoc/command substitution/shell control structures always require approval |
+| **Approval flow** | Uses MCP elicitation popup when supported; otherwise returns "approval required" without executing, and only runs with `userApproved=true` after explicit user consent in chat |
+| **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
+| **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
+| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 37 automated tests cover parsing, decryption, safety levels, pool and MCP end-to-end |
+
+---
+
+## Quick Start (3 steps)
+
+| Step | What | Time |
+|---|---|---|
+| 1 | Install Node.js (skip if present) | 2 min |
+| 2 | Download this project + install deps | 2 min |
+| 3 | Paste a config block into your AI client | 1 min |
+
+After restarting the client, say "list my SSH sessions" to verify.
+
+---
+
+## Step 1: Install Node.js
+
+Requires Node.js 18 or newer.
+
+**Check**: open a terminal (PowerShell / CMD on Windows) and run:
+
+```bash
+node -v
+```
+
+If it prints `v18.x.x` or newer (e.g. `v22.23.5`), skip this. If not found, install:
+
+| OS | How |
+|---|---|
+| Windows | Download the **LTS** installer from https://nodejs.org and click through. Reopen the terminal afterwards |
+| macOS | Same installer, or `brew install node` |
+
+Verify again with `node -v`.
+
+---
+
+## Step 2: Install this server
+
+### Option A: From source (recommended)
+
+```bash
+git clone https://github.com/slowpoke-bady/mobaxterm-mcp.git
+cd mobaxterm-mcp
+
+npm install
+npm test
+```
+
+You should see `pass 37`.
+
+> No git? Use "Code" → "Download ZIP" on GitHub, extract, then run `npm install`.
+
+### Option B: Global install / npx (if published to npm)
+
+```bash
+npm install -g mobaxterm-mcp
+```
+
+Then use `mobaxterm-mcp` as the launch command, or `npx -y mobaxterm-mcp` without installing.
+
+---
+
+## Step 3: Configure your AI client
+
+Pick your client and paste the JSON. **Replace paths with your own.** On Windows use forward slashes `/` or double backslashes `\\`, e.g. `D:/Code/personal/mobaxterm-mcp/src/index.js`.
+
+### WorkBuddy
+
+Config file: `C:\Users\<you>\.workbuddy\mcp.json` (macOS: `~/.workbuddy/mcp.json`). Create if missing.
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "type": "stdio",
+      "command": "D:/Software/Node/node.exe",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"],
+      "env": {}
+    }
+  }
+}
+```
+
+Restart WorkBuddy afterwards.
+
+### Claude Code
+
+Option 1 — CLI:
+
+```bash
+claude mcp add mobaxterm -- node D:/Code/personal/mobaxterm-mcp/src/index.js
+```
+
+Option 2 — edit the config file. Note: if `CLAUDE_CONFIG_DIR` is set, edit `.claude.json` under that directory, not `~/.claude.json`.
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "type": "stdio",
+      "command": "D:/Software/Node/node.exe",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"],
+      "env": {}
+    }
+  }
+}
+```
+
+Verify with `claude mcp list`.
+
+### Cursor
+
+`~/.cursor/mcp.json` (project-level: `.mcp.json` in the project):
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "node",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"]
+    }
+  }
+}
+```
+
+### Cline (VS Code extension)
+
+In Cline settings: "MCP Servers" → "Add Server":
+
+- **Name**: `mobaxterm`
+- **Command**: `node`
+- **Args**: `D:/Code/personal/mobaxterm-mcp/src/index.js`
+
+### Claude Desktop
+
+| OS | Path |
+|---|---|
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "node",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"]
+    }
+  }
+}
+```
+
+Restart Claude Desktop afterwards.
+
+### CCSwitch and other MCP managers
+
+Add **one** shared record to the `mcp_servers` table with the config above and enable the `enabled_*` switches — it syncs to all agents. Configure once.
+
+---
+
+## Authentication: let it connect automatically
+
+### Recommended: reuse passwords saved in MobaXterm
+
+If you ticked "save password" in MobaXterm, just tell this server your **MobaXterm master password** and it decrypts and connects locally — no per-server setup.
+
+**Two guided steps on first use:**
+
+1. Call **`credential_status`**.
+   - Reads `MobaXterm.ini`, checks whether a master password is required and whether it is configured, and returns the next step.
+   - Example: `需要主密码=true`, `加密条目数=35`, `主密码已配置=false`, `下一步=请调用「设置主密码」工具…`
+2. If required, call **`setup_master_password`**:
+   ```json
+   { "masterPassword": "your MobaXterm master password" }
+   ```
+   - The password is verified against real ini entries before anything is saved.
+   - Only ciphertext is written; session passwords are decrypted immediately for the current client (other clients pick it up after restart).
+
+**What is on disk?**
+
+| File | Content |
+|---|---|
+| `~/.mobaxterm-mcp/credentials.json` | Ciphertext only: AES-256-GCM `ciphertext` / `iv` / `tag` / `salt` — **no plaintext password** |
+| `~/.mobaxterm-mcp/.vault.key` | Independent random 256-bit key (hidden file) |
+
+**Crypto**: random 256-bit key + scrypt (N=131072, r=8, p=1) + AES-256-GCM + machine fingerprint binding. Ciphertext and key are stored separately; one file alone cannot decrypt. Re-setup is required on a new machine. Plaintext exists only in memory — never logged, returned by tools, or uploaded.
+
+**Plaintext auto-migration**: if you manually write `{ "masterPassword": "..." }` into `~/.mobaxterm-mcp/credentials.json`, the server detects plaintext at startup and **immediately rewrites the file as ciphertext**, then uses it. `credential_status` reports `启动时发现明文并已加密=true`. If written while the server is running, calling `credential_status` triggers migration immediately.
+
+**CLI setup (recommended, no echo)**:
+
+```bash
+npm run setup
+```
+
+Prompts for the master password without echo and outside shell history, verifies it against `MobaXterm.ini` locally (exits without writing on failure), then saves it encrypted.
+
+**Temporary option — environment variable (not written to disk)**
+
+```json
+"env": { "MOBAXTERM_MASTER_PASSWORD": "your MobaXterm master password" }
+```
+
+Takes precedence over the credentials file; plaintext lives in client config, so do not share that config.
+
+### Other auth methods (when MobaXterm has no saved password)
+
+| Method | `env` entry |
+|---|---|
+| Private key | `"MOBAXTERM_SSH_KEY": "C:/Users/you/.ssh/id_ed25519"` (add `MOBAXTERM_SSH_PASSPHRASE` if encrypted) |
+| SSH agent | `"SSH_AUTH_SOCK": "<agent path>"` |
+| Password | `"MOBAXTERM_SSH_PASSWORD": "<password>"` |
+
+> On failure the server returns a Chinese hint explaining what to check.
+
+### Supported MobaXterm versions and formats
+
+Detected automatically per entry; mixed formats in one ini are handled:
+
+| MobaXterm | Format | Master password | Handling |
+|---|---|---|---|
+| **v25+** (25.x / 26.x) | `_@` prefix + 16-char random IV + base64(AES-256-CFB8), key = first 32 bytes of SHA512(master password) | Required | Inline IV decryption |
+| **≤ v24** (with master password) | Plain base64, fixed IV = AES-256-ECB(key, 16 zero bytes) | Required | Tried with master password; `credential_status` flags legacy entries |
+| **Legacy / no master password** | 16-byte character-table obfuscation (session password derived from `system user+hostname` and `connection user+hostname`; credentials from `SessionP`), not AES | Not required | Auto-decrypted locally; GBK for Chinese passwords |
+| **Plaintext** | Readable text | Not required | Used directly |
+
+- Both `Passwords` (`port:user@host` keys) and `Credentials` (`name=user:cipher`) sections are supported.
+- Legacy obfuscation depends on the machine name and login user that created the ini, so it only decrypts on that machine (same limitation as MobaXterm itself).
+- `_@` entries count as "master password required"; legacy base64 entries as "suspected legacy master-password entries"; legacy obfuscated and plaintext entries need no master password.
+
+---
+
+## Where is MobaXterm.ini (all install types)
+
+Auto-discovered; override with `--ini <path>` or `MOBAXTERM_INI_PATH`.
+
+| Install type | Common ini location |
+|---|---|
+| **Portable / ZIP** | Root of the extracted directory, e.g. `D:\Software\MobaXterm...\MobaXterm.ini` |
+| **Installer (Windows)** | `C:\Users\<user>\Documents\MobaXterm\MobaXterm.ini` or `%APPDATA%\Mobatek\MobaXterm\` |
+| **Custom** | Point `MOBAXTERM_INI_PATH` anywhere |
+
+```json
+"env": { "MOBAXTERM_INI_PATH": "D:/Software/MobaXterm/MobaXterm.ini" }
+```
+
+Extra search paths:
+
+```json
+"env": { "MOBAXTERM_SEARCH_PATHS": "D:/Software;E:/tools" }
+```
+
+---
+
+## macOS / Linux users
+
+MobaXterm itself is Windows-only, but **this MCP server is cross-platform** (Node.js):
+
+| Scenario | How |
+|---|---|
+| Copy ini from Windows | Put it at `~/.config/Mobatek/MobaXterm/MobaXterm.ini` or `~/Documents/MobaXterm/MobaXterm.ini` |
+| ini elsewhere | Set `MOBAXTERM_INI_PATH` |
+| No MobaXterm at all | Use private key / agent auth with session info in the config |
+
+Find node with `which node`.
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "/usr/local/bin/node",
+      "args": ["/Users/you/mobaxterm-mcp/src/index.js"],
+      "env": { "MOBAXTERM_INI_PATH": "/Users/you/Documents/MobaXterm/MobaXterm.ini" }
+    }
+  }
+}
+```
+
+---
+
+## All Tools
+
+14 tools in total:
+
+### Credentials & sessions
+
+| Tool | Purpose |
+|---|---|
+| `credential_status` | **Call first**: checks master-password requirement, configuration, decryptable count |
+| `setup_master_password` | **Second step**: verifies and encrypts the master password; `force=true` to overwrite |
+| `list_sessions` | Lists sessions; filter by `group` / `protocol` / `query` / `host` / `username` / `port` |
+| `get_session` | Get one session by id / name / `group/name` |
+| `reload_sessions` | Reload ini after editing sessions in MobaXterm |
+
+### SSH execution
+
+| Tool | Purpose |
+|---|---|
+| `ssh_test` | Test connectivity and latency |
+| `ssh_exec` | Run a remote command: read-only whitelist runs directly, others need approval, dangerous ones denied; supports `timeoutMs` (1–600 s) / `maxBytes` (1 KB–10 MB) |
+| `ssh_batch_exec` | Run one command concurrently across sessions with per-host results; `concurrency` 1–16 (default 4); one approval covers all targets; omitting `sessions` targets all SSH sessions |
+
+### File transfer
+
+| Tool | Purpose |
+|---|---|
+| `ssh_upload` | Upload local file or directory recursively via SFTP; requires approval; local path must be within allowed roots |
+| `ssh_download` | Download remote file or directory recursively into allowed local roots |
+| `ssh_list` | List a remote directory read-only (name/type/size/mtime), default 500, max 5000 entries |
+
+### Connections, tunnels & audit
+
+| Tool | Purpose |
+|---|---|
+| `ssh_forward` | Local port forwarding (like `ssh -L`): `start` (needs approval), `list`, `stop` (all if `id` omitted); binds `127.0.0.1` only |
+| `ssh_close` | Close pooled SSH connections (all if `session` omitted) |
+| `audit_tail` | Read recent local audit entries; filter by `limit` and `decision` |
+
+**Connection pool**: sessions reuse one SSH connection across calls; default max 4, idle eviction after 5 minutes (`MOBAXTERM_POOL_SIZE` / `MOBAXTERM_POOL_IDLE_MS`); broken connections are discarded and re-handshaked; all closed on process exit.
+
+---
+
+## Command Safety Policy (whitelist + three levels)
+
+Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`src/safety.js`) before execution:
+
+| Level | Scope | Behavior |
+|---|---|---|
+| **Allow (read-only whitelist)** | Explicitly listed inspection commands: `ls`, `cat`, `grep`, `find` (without delete/exec flags), `ps`, `top`, `df`, `du`, `uname`, `ip addr`, `ss`, `systemctl status`, `journalctl`, `docker ps/logs`, `kubectl get`, `git status/log/diff`, `curl` (GET), `python3 --version`, etc.; commands that can write files (`sort -o`, `uniq in out`, `tree -o`, `xxd in out`, `ifconfig iface up`, `arp -d`, `swapon`…) are downgraded when params are not safe; safe pipes / `&&` / `||` of the above | Executes directly |
+| **Approval required (everything else)** | Anything not whitelisted (unknown commands, `tar`, `unzip`, `rsync`, …), multiline/heredoc, command substitution `$(...)` / backticks, process substitution, shell control structures (`if`/`for`/`while`/`eval`/`source`…), unclosed quotes, write redirection `>`, background `&`; plus `rm` (non-system path), `mkdir`, `cp`, `mv`, `chmod`, `sed -i`, service start/stop, package install, container create/remove, interpreters, `ssh`/`scp`, etc. | Requests user approval first; runs only if approved |
+| **Deny (dangerous)** | `rm -rf /`, `rm -rf ~`, `rm --no-preserve-root`, `mkfs`/`wipefs`/`shred`, `dd of=/dev/…`, writing block devices, shutdown/reboot/`systemctl reboot|poweroff`, `curl|sh`/`wget|bash`, editing `/etc/passwd` etc., `chmod -R 777 /`, fork bombs, `kill -9 1` | **Never allowed, regardless of approval** |
+
+> Default-deny: new commands or new flags never slip through; they just trigger one approval request.
+
+**Timeout & output limits**: `ssh_exec` defaults to 30 s (`timeoutMs` 1000–600000, or `MOBAXTERM_SSH_TIMEOUT`); on timeout it sends `KILL` before closing the channel. `stdout`/`stderr` each capped at 256 KB (`maxBytes` 1 KB–10 MB), truncated on byte boundaries without garbled characters, flagged `truncated: true`. Not suitable for interactive commands (`top`, `vim`, `less`).
+
+**Approval methods**:
+
+1. **Popup (preferred)**: when the client supports MCP elicitation, the server asks for confirmation; runs only if you tick approve.
+2. **Chat fallback**: otherwise the tool returns `需要授权=true, 已执行=false` with the command and reason; the AI may only retry with `userApproved=true` after your explicit consent in chat.
+
+**Audit log**: every remote execution, upload/download, approval or denial is appended to `~/.mobaxterm-mcp/audit.log` (JSONL). Fields: time, tool, session (id/name/masked host/port), command (redacted: `-p<password>` / `--password=` become `***`), level, reason, decision (executed / unapproved-not-executed / denied / failed), approval source (whitelist / elicitation / userApproved), exit code, duration. **No passwords, keys or output bodies are logged.** Read via `audit_tail` or directly; override path with `MOBAXTERM_AUDIT_LOG`; file permissions owner-only.
+
+> Upload (`ssh_upload`) and opening a tunnel (`ssh_forward start`) are also changes and follow the approval flow. Pipes/chains are inspected segment by segment; any non-read-only segment downgrades to "approval required".
+
+---
+
+## Environment Variables
+
+| Variable | Meaning |
+|---|---|
+| `MOBAXTERM_MASTER_PASSWORD` | MobaXterm master password |
+| `MOBAXTERM_CREDENTIALS_FILE` | Credentials file (default `~/.mobaxterm-mcp/credentials.json`) |
+| `MOBAXTERM_AUDIT_LOG` | Audit log path (default `~/.mobaxterm-mcp/audit.log`) |
+| `MOBAXTERM_INI_PATH` | Explicit `MobaXterm.ini` path |
+| `MOBAXTERM_SEARCH_PATHS` | Extra search paths (`;` or `:` separated) |
+| `MOBAXTERM_SSH_KEY` / `MOBAXTERM_SSH_PASSPHRASE` | Private key auth |
+| `MOBAXTERM_SSH_PASSWORD` | Password auth |
+| `SSH_AUTH_SOCK` | Agent auth |
+| `MOBAXTERM_SSH_TIMEOUT` | Timeout in ms (default 30000) |
+| `MOBAXTERM_POOL_SIZE` | Max pooled connections (default 4) |
+| `MOBAXTERM_POOL_IDLE_MS` | Pool idle eviction ms (default 300000) |
+| `MOBAXTERM_REVEAL_SENSITIVE` | `1` enables unmasked output (still requires `reveal: true` per call) |
+| `MOBAXTERM_LOCAL_ROOTS` | Allowed local roots for SFTP (`;` or `:` separated) |
+
+CLI flags: `--ini`, `--key`, `--passphrase`, `--password`, `--agent`, `--timeout`, `--help`. Run `node src/index.js --help`.
+
+---
+
+## FAQ
+
+**Q: Tools don't show up in the client?**
+A: Check that paths exist; restart the client; Claude Code users check `CLAUDE_CONFIG_DIR`.
+
+**Q: `AUTH_FAILED`?**
+A: Verify the master password in `~/.mobaxterm-mcp/credentials.json`; make sure the session had its password saved in MobaXterm; or switch to key/agent/password auth.
+
+**Q: MobaXterm.ini not found?**
+A: Set `MOBAXTERM_INI_PATH`.
+
+**Q: Does it work on Mac?**
+A: Yes. The server is cross-platform; only MobaXterm itself has no Mac build.
+
+**Q: Are passwords uploaded?**
+A: No. Everything is decrypted locally in memory.
+
+---
+
+## Privacy & Security
+
+- **Zero upload**: no telemetry, no external requests; connections occur only for sessions you explicitly use.
+- **Local decryption**: saved passwords are decrypted only on your machine with your master password.
+- **Memory only**: decrypted passwords never touch disk, logs or tool responses.
+- **Encrypted at rest**: AES-256-GCM ciphertext with a separate 256-bit key in `.vault.key`; scrypt key derivation bound to the machine.
+- **Isolated credentials**: stored outside the project (`~/.mobaxterm-mcp/`), never committed or packaged; plaintext auto-migrates to ciphertext.
+- **Masked output**: hosts and usernames masked unless `MOBAXTERM_REVEAL_SENSITIVE=1` and `reveal: true`.
+- **Safety net**: default-deny whitelist, unbypassable dangerous-command denylist, full audit trail.
+
+---
+
+## License
+
+MIT

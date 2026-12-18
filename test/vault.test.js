@@ -7,13 +7,14 @@ import crypto from 'node:crypto';
 import { encryptVault, decryptVault, writeEncryptedCredential, readEncryptedCredential } from '../src/vault.js';
 import { detectMasterPasswordRequired, verifyMasterPassword, migrateLegacyCredential, loadMasterPassword } from '../src/credentials.js';
 
+// 生成 MobaXterm v25+ 格式密文：_@开头 + 16 字符 IV + base64(密文)
 function encryptEntry(master, plain) {
   const key = crypto.createHash('sha512').update(Buffer.from(master, 'utf8')).digest().subarray(0, 32);
-  const ecb = crypto.createCipheriv('aes-256-ecb', key, null);
-  ecb.setAutoPadding(false);
-  const iv = Buffer.concat([ecb.update(Buffer.alloc(16)), ecb.final()]);
-  const c = crypto.createCipheriv('aes-256-cfb8', key, iv);
-  return '_@' + Buffer.concat([c.update(Buffer.from(plain, 'utf8')), c.final()]).toString('base64');
+  const ivChars = crypto.randomBytes(16).toString('base64').replace(/[^A-Za-z0-9]/g, 'A').slice(0, 16);
+  const c = crypto.createCipheriv('aes-256-cfb8', key, Buffer.from(ivChars, 'latin1'));
+  const ct = Buffer.concat([c.update(Buffer.from(plain, 'utf8')), c.final()]);
+  const header = Buffer.from('/+' + ivChars + 'AA', 'base64');
+  return Buffer.concat([header, ct]).toString('base64').replace(/\+/g, '@').replace(/\//g, '_');
 }
 
 test('凭据加密：加解密自洽，错误密钥无法解开', () => {

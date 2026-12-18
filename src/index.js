@@ -12,6 +12,7 @@ import {
   passwordForSession,
   detectMasterPasswordRequired,
   verifyMasterPassword,
+  checkMasterPassword,
   saveEncryptedMasterPassword,
   migrateLegacyCredential,
 } from './credentials.js';
@@ -48,6 +49,8 @@ config.sessionPasswords = {
 };
 if (masterPassword) {
   process.stderr.write(`本地解密出 ${decodedPasswords.size} 条会话密码（仅内存使用）\n`);
+} else if (decodedPasswords.size > 0) {
+  process.stderr.write(`已通过旧版内置算法自动解密 ${decodedPasswords.size} 条会话密码（仅内存使用）\n`);
 } else if (passwordRequirement.需要主密码) {
   process.stderr.write(`检测到 ${passwordRequirement.加密条目数} 条主密码加密的会话密码，尚未配置。请调用「检查凭证状态」与「设置主密码」工具。\n`);
 } else {
@@ -200,19 +203,25 @@ server.registerTool('credential_status', {
     process.stderr.write('检测到手工写入的明文主密码，已自动加密写入凭据文件\n');
   }
   const configured = Boolean(masterPassword);
+  const requiresConfig = passwordRequirement.需要主密码 || (passwordRequirement.疑似旧版主密码条目数 || 0) > 0;
   return ok({
     需要主密码: passwordRequirement.需要主密码,
     加密条目数: passwordRequirement.加密条目数,
     密码条目数: passwordRequirement.密码条目数,
     已设置主密码标记: passwordRequirement.主密码标记,
+    疑似旧版主密码条目数: passwordRequirement.疑似旧版主密码条目数 || 0,
+    旧版混淆条目数: passwordRequirement.旧版混淆条目数 || 0,
     判断依据: passwordRequirement.依据,
     主密码已配置: configured,
     启动时发现明文并已加密: migration.migrated,
     可解密会话密码数: decodedPasswords.size,
+    支持的加密版本: ['v25+（_@ 行内随机 IV）', '≤v24（固定 IV 主密码）', '旧版字符表混淆（无主密码）', '明文'],
     存储方式: '密文 + 独立随机密钥文件（AES-256-GCM + scrypt + 本机绑定）',
-    下一步: passwordRequirement.需要主密码
+    下一步: requiresConfig
       ? (configured ? '主密码已配置；若连接失败请确认该会话已在 MobaXterm 保存密码。' : '请调用「设置主密码」工具，传入 MobaXterm 主密码。')
-      : '无需主密码；连接失败时可改用私钥 / agent / 密码凭证。',
+      : (decodedPasswords.size > 0
+        ? `已自动解密 ${decodedPasswords.size} 条已保存的会话密码，可直接连接。`
+        : '无需主密码；连接失败时可改用私钥 / agent / 密码凭证。'),
   });
 }));
 
@@ -224,8 +233,8 @@ server.registerTool('setup_master_password', {
     force: z.boolean().optional().describe('已配置时是否覆盖，默认 false'),
   }),
 }, wrap((args) => {
-  if (!passwordRequirement.需要主密码) {
-    return ok({ 需要主密码: false, 说明: '当前 MobaXterm.ini 中没有主密码加密条目，无需设置主密码。' });
+  if (!passwordRequirement.密码条目数) {
+    return ok({ 需要主密码: false, 说明: '当前 MobaXterm.ini 中没有保存任何会话密码，无需设置主密码。' });
   }
   if (masterPassword && !args.force) {
     return ok({ 已配置: true, 说明: '主密码已配置。如需更换，请传入 force=true 并设置新的 masterPassword。' });
@@ -238,8 +247,9 @@ server.registerTool('setup_master_password', {
       说明: '请先在 MobaXterm 中确认主密码可正常打开会话。输入后本地校验并加密写入，不上传互联网。',
     });
   }
-  if (!verifyMasterPassword(iniPath, pwd, decodeIni)) {
-    throw new Error('主密码校验失败：无法解密 MobaXterm.ini 中的密码条目，请确认主密码是否正确。');
+  const check = checkMasterPassword(iniPath, pwd, decodeIni);
+  if (!check.正确) {
+    throw new Error(`主密码校验失败：只能解密 ${check.可解密条数}/${check.总条目数} 条密码记录，请确认主密码是否正确（区分大小写）。`);
   }
   const saved = saveEncryptedMasterPassword(pwd);
   masterPassword = pwd;

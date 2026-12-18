@@ -13,6 +13,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "setup": "node setup-credential.mjs",
     "test": "node --test test/*.test.js"
   },
   "engines": {

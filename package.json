@@ -38,7 +38,7 @@
     "backup:import": "node backup-credential.mjs import",
     "lint": "node scripts/lint.mjs",
     "build:sea": "node scripts/build-sea.mjs",
-    "test": "node --test test/*.test.js"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

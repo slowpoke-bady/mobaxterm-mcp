@@ -47,12 +47,14 @@ function inferBackend(payload) {
 }
 
 // Windows DPAPI：用当前 Windows 用户凭据加密/解密密钥（无需额外口令，换机/换用户无法解密）
+// 直接调用 .NET ProtectedData（Add-Type 加载程序集），不依赖 PowerShell 安全模块的自动加载，
+// 避免在 PSModulePath 被改写（如 CI runner）的机器上出现 CouldNotAutoloadMatchingModule。
 function dpapiProtect(text) {
   if (process.platform !== 'win32') throw new Error('DPAPI 仅支持 Windows');
   const out = execFileSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command',
-      '$s = $env:MOBAXTERM_DPAPI_IN | ConvertTo-SecureString -AsPlainText -Force; ConvertFrom-SecureString $s'],
+      'Add-Type -AssemblyName System.Security; $b = [Text.Encoding]::UTF8.GetBytes($env:MOBAXTERM_DPAPI_IN); $p = [Security.Cryptography.ProtectedData]::Protect($b, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Convert]::ToBase64String($p)'],
     { env: { ...process.env, MOBAXTERM_DPAPI_IN: text }, encoding: 'utf8', windowsHide: true }
   );
   const v = out.trim();
@@ -65,10 +67,10 @@ function dpapiUnprotect(text) {
   const out = execFileSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command',
-      '$s = ConvertTo-SecureString $env:MOBAXTERM_DPAPI_IN; $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringAuto($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }'],
+      'Add-Type -AssemblyName System.Security; $b = [Convert]::FromBase64String($env:MOBAXTERM_DPAPI_IN); $p = [Security.Cryptography.ProtectedData]::Unprotect($b, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Convert]::ToBase64String($p)'],
     { env: { ...process.env, MOBAXTERM_DPAPI_IN: text }, encoding: 'utf8', windowsHide: true }
   );
-  return out.trim();
+  return Buffer.from(out.trim(), 'base64').toString('utf8');
 }
 
 // 密钥派生：随机密钥文件 + 盐 + scrypt 高成本派生 AES-256 密钥。

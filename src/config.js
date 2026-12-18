@@ -110,7 +110,11 @@ export function discoverIni(searchPaths = []) {
     appendCandidate(candidates, 'C:/Program Files/Mobatek/MobaXterm/MobaXterm.ini');
     appendCandidate(candidates, 'C:/Program Files (x86)/Mobatek/MobaXterm/MobaXterm.ini');
   } else {
+    // macOS / Linux：MobaXterm 无原生版本，此处兼容把 Windows 的 ini 复制到常见位置的情况
     appendCandidate(candidates, path.join(os.homedir(), '.config', 'Mobatek', 'MobaXterm', 'MobaXterm.ini'));
+    appendCandidate(candidates, path.join(os.homedir(), 'MobaXterm', 'MobaXterm.ini'));
+    appendCandidate(candidates, path.join(os.homedir(), 'Documents', 'MobaXterm', 'MobaXterm.ini'));
+    appendCandidate(candidates, path.join('/Applications', 'MobaXterm.app', 'Contents', 'Resources', 'MobaXterm.ini'));
   }
 
   for (const p of searchPaths) {

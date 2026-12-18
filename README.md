@@ -1,80 +1,380 @@
 # mobaxterm-mcp
 
-把 MobaXterm 会话与 SSH/SFTP 操作暴露给任意 MCP 客户端（WorkBuddy、Claude Code、Cursor 等）的 MCP 服务。
+让 AI 助手直接操作你在 MobaXterm 里保存的服务器会话——列会话、连 SSH、执行命令、传文件。
 
-**纯本地设计**：无遥测、无外部网络请求；只有你显式选择的 SSH 会话才会产生连接。
+一个 MCP 服务，配置一次，WorkBuddy、Claude Code、Cursor、Cline、Claude Desktop 等客户端都能用。
 
-## 安全设计
+**纯本地运行**：无遥测、不上传任何数据到互联网。密码只在你的机器上解密和使用。
 
-- **可选**：若提供 MobaXterm 主密码，服务会在**本地**解密会话密码（`[密码]` 段）并自动用于 SSH 认证；不提供则走下方通用凭证方式。
-- 解密后的密码**仅在内存中**，不写日志、不写文件、不回传给工具、不上传网络。
-- 主密码存放在项目目录之外的 `~/.mobaxterm-mcp/credentials.json`（不会被打包/提交），也可用环境变量注入。
-- 工具输出默认遮蔽主机与用户名；仅当设置 `MOBAXTERM_REVEAL_SENSITIVE=1` 且单次调用传 `reveal: true` 时才显示明文。
-- SFTP 本地路径限制在 `MOBAXTERM_LOCAL_ROOTS` 内（默认仅当前工作目录）。
+---
 
-## 安装
+## 目录
+
+- [它能做什么](#它能做什么)
+- [三步开始（小白版）](#三步开始小白版)
+- [第一步：安装 Node.js](#第一步安装-nodejs)
+- [第二步：安装本服务](#第二步安装本服务)
+- [第三步：配置你的 AI 客户端](#第三步配置你的-ai-客户端)
+- [认证：让它自动连上服务器](#认证让它自动连上服务器)
+- [MobaXterm.ini 在哪（各种安装方式）](#mobaxtermini-在哪各种安装方式)
+- [macOS / Linux 用户](#macos--linux-用户)
+- [所有工具](#所有工具)
+- [全部环境变量](#全部环境变量)
+- [常见问题](#常见问题)
+- [隐私与安全](#隐私与安全)
+
+---
+
+## 它能做什么
+
+装好之后，你可以直接对 AI 说：
+
+- "列出我的服务器会话"
+- "连上生产服务器，看看磁盘空间"
+- "把本地的 app.log 传到测试服务器的 /tmp 下"
+- "在 XXX 服务器上执行 `systemctl status nginx`"
+
+AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密码**，无需每次手输。
+
+---
+
+## 三步开始（小白版）
+
+| 步骤 | 做什么 | 预计 |
+|---|---|---|
+| 1 | 装 Node.js（已有可跳过） | 2 分钟 |
+| 2 | 下载本项目 + 装依赖 | 2 分钟 |
+| 3 | 把一段配置粘到你的 AI 客户端 | 1 分钟 |
+
+配好后重启客户端，说一句"列出我的 SSH 会话"验证。
+
+---
+
+## 第一步：安装 Node.js
+
+本服务需要 Node.js 18 或更高版本。
+
+**检查是否已装**：打开终端（Windows 用 PowerShell / CMD，macOS 用终端），输入：
 
 ```bash
+node -v
+```
+
+如果显示 `v18.x.x` 或更高（如 `v22.23.5`），跳过本节。如果提示"不是内部命令"，按下面装：
+
+| 系统 | 做法 |
+|---|---|
+| Windows | 到 https://nodejs.org 下载 **LTS 版**安装包，双击一路下一步。装完重新打开终端 |
+| macOS | 同上下载 macOS 安装包；或用 `brew install node` |
+
+装完再跑一次 `node -v` 确认。
+
+---
+
+## 第二步：安装本服务
+
+### 方式 A：下载源码（推荐，适合所有人）
+
+```bash
+# 1. 克隆或下载本项目到本地，例如：
+git clone https://github.com/slowpoke-bady/mobaxterm-mcp.git
+cd mobaxterm-mcp
+
+# 2. 安装依赖（只需一次）
 npm install
+
+# 3. 验证安装成功
 npm test
 ```
 
-要求 Node.js >= 18。
+看到 `pass 7` 之类的输出即成功。
 
-## MCP 客户端配置
+> 不会用 git？直接到 GitHub 页面点 "Code" → "Download ZIP"，解压后进入目录执行 `npm install`。
+
+### 方式 B：全局安装（命令行更简洁）
+
+```bash
+npm install -g mobaxterm-mcp
+```
+
+装完后服务的启动命令是 `mobaxterm-mcp`（下文配置里用它替代 `node <路径>/src/index.js`）。
+
+---
+
+## 第三步：配置你的 AI 客户端
+
+选你正在用的客户端，把对应 JSON 粘进去。**注意把路径换成你自己的实际路径**。
+
+Windows 路径用正斜杠 `/` 或双反斜杠 `\\`，例如 `D:/Code/personal/mobaxterm-mcp/src/index.js`。
+
+### WorkBuddy
+
+配置文件：`C:\Users\<你的用户名>\.workbuddy\mcp.json`（macOS 为 `~/.workbuddy/mcp.json`）。没有就新建。
 
 ```json
 {
   "mcpServers": {
     "mobaxterm": {
-      "command": "node",
-      "args": ["<绝对路径>/mobaxterm-mcp/src/index.js"],
+      "type": "stdio",
+      "command": "D:/Software/Node/node.exe",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"],
       "env": {}
     }
   }
 }
 ```
 
-`MobaXterm.ini` 会自动在标准安装目录与便携版目录中查找。可用 `--ini <路径>` 或 `MOBAXTERM_INI_PATH` 指定。
+改完后**重启 WorkBuddy**。
 
-## 认证方式（按优先级）
+### Claude Code
 
-1. **复用 MobaXterm 已保存的密码（推荐）**：配置主密码后可零操作连接已保存密码的会话。二选一：
-   - 凭据文件 `~/.mobaxterm-mcp/credentials.json`：`{ "masterPassword": "你的主密码" }`
-   - 环境变量 `MOBAXTERM_MASTER_PASSWORD=<主密码>`（不落盘，适合临时/高安全场景）
-2. 以下通用方式（若上面未配置或该会话无保存密码，按优先级使用）：
+方式一——命令行（最简单）：
 
-| 方式 | 配置 |
+```bash
+claude mcp add mobaxterm -- node D:/Code/personal/mobaxterm-mcp/src/index.js
+```
+
+方式二——编辑配置文件。注意：如果设置了 `CLAUDE_CONFIG_DIR` 环境变量，要改的是那个目录下的 `.claude.json`，不是 `~/.claude.json`。
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "type": "stdio",
+      "command": "D:/Software/Node/node.exe",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"],
+      "env": {}
+    }
+  }
+}
+```
+
+验证：`claude mcp list`，应看到 `mobaxterm`。
+
+### Cursor
+
+配置：`~/.cursor/mcp.json`（项目级为项目目录 `.mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "node",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"]
+    }
+  }
+}
+```
+
+### Cline（VS Code 插件）
+
+Cline 设置里找到 "MCP Servers" → "Add Server"，填入：
+
+- **Name**: `mobaxterm`
+- **Command**: `node`
+- **Args**: `D:/Code/personal/mobaxterm-mcp/src/index.js`
+
+### Claude Desktop
+
+配置文件位置：
+
+| 系统 | 路径 |
 |---|---|
-| 私钥 | `MOBAXTERM_SSH_KEY=<路径>`（可选 `MOBAXTERM_SSH_PASSPHRASE`） |
-| SSH agent | `SSH_AUTH_SOCK=<agent 路径>` |
-| 密码 | `MOBAXTERM_SSH_PASSWORD=<密码>`（建议用环境变量） |
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
 
-命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "node",
+      "args": ["D:/Code/personal/mobaxterm-mcp/src/index.js"]
+    }
+  }
+}
+```
 
-## 工具
+改完重启 Claude Desktop。
+
+### CCSwitch 等 MCP 管理器
+
+若用 CCSwitch 管理所有 agent 的 MCP，在其数据库 `mcp_servers` 表添加**一条**公共记录，配置同上，然后把 `enabled_*` 开关打开即可同步到所有 agent。只需配一次。
+
+### 用 `npx` 免安装（进阶）
+
+不想装依赖可直接：
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "npx",
+      "args": ["-y", "mobaxterm-mcp"]
+    }
+  }
+}
+```
+
+---
+
+## 认证：让它自动连上服务器
+
+### 推荐：复用 MobaXterm 已保存的密码
+
+如果你在 MobaXterm 里连服务器时勾过"保存密码"，只需告诉本服务你的 **MobaXterm 主密码**，它就能在本地解密并自动连接，不用逐台服务器配置。
+
+**配置主密码**（二选一）：
+
+**方式 1 — 凭据文件（推荐，持久）**
+
+在 `~/.mobaxterm-mcp/credentials.json` 写入：
+
+```json
+{
+  "masterPassword": "你的MobaXterm主密码"
+}
+```
+
+Windows 实际路径：`C:\Users\<你的用户名>\.mobaxterm-mcp\credentials.json`
+
+**方式 2 — 环境变量（临时，不落盘）**
+
+在客户端配置的 `env` 里加：
+
+```json
+"env": { "MOBAXTERM_MASTER_PASSWORD": "你的MobaXterm主密码" }
+```
+
+生成凭据文件模板：
+
+```bash
+node -e "require('./src/credentials.js').ensureCredentialFile()"
+```
+
+### 其他认证方式（没用 MobaXterm 存密码时）
+
+按优先级，可任选：
+
+| 方式 | 在 `env` 里配置 |
+|---|---|
+| 私钥 | `"MOBAXTERM_SSH_KEY": "C:/Users/你/.ssh/id_ed25519"`（加密私钥再加 `MOBAXTERM_SSH_PASSPHRASE`） |
+| SSH agent | `"SSH_AUTH_SOCK": "<agent 路径>"` |
+| 密码 | `"MOBAXTERM_SSH_PASSWORD": "<密码>"` |
+
+> 连接失败时，服务会返回中文提示告诉你该检查什么。
+
+---
+
+## MobaXterm.ini 在哪（各种安装方式）
+
+服务会自动查找，找不到时用 `--ini <路径>` 或环境变量 `MOBAXTERM_INI_PATH` 手动指定。
+
+| 安装方式 | 常见 ini 位置 |
+|---|---|
+| **便携版 / 解压版** | 解压目录根部，如 `D:\Software\MobaXterm中文版26.4专业版\MobaXterm.ini` |
+| **安装包版（Windows）** | `C:\Users\<用户>\Documents\MobaXterm\MobaXterm.ini` 或 `%APPDATA%\Mobatek\MobaXterm\` |
+| **自定义位置** | 用 `MOBAXTERM_INI_PATH` 指向任意路径 |
+
+手动指定示例（客户端配置的 `env`）：
+
+```json
+"env": { "MOBAXTERM_INI_PATH": "D:/Software/MobaXterm中文版26.4专业版/MobaXterm.ini" }
+```
+
+找不到时开启搜索路径：
+
+```json
+"env": { "MOBAXTERM_SEARCH_PATHS": "D:/Software;E:/tools" }
+```
+
+---
+
+## macOS / Linux 用户
+
+MobaXterm 本身只有 Windows 版，但**本 MCP 服务跨平台**（Node.js 实现），Mac 上完全可用：
+
+| 场景 | 做法 |
+|---|---|
+| ini 从 Windows 拷到 Mac | 放到 `~/.config/Mobatek/MobaXterm/MobaXterm.ini` 或 `~/Documents/MobaXterm/MobaXterm.ini`，服务会自动找到 |
+| ini 在共享盘 / 其他位置 | 用 `MOBAXTERM_INI_PATH` 指定绝对路径 |
+| 根本不用 MobaXterm，只想连 SSH | 也能用：客户端配置里只需给出会话信息，或用私钥/agent 认证 |
+
+Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `which node` 查。配置示例：
+
+```json
+{
+  "mcpServers": {
+    "mobaxterm": {
+      "command": "/usr/local/bin/node",
+      "args": ["/Users/你的用户名/mobaxterm-mcp/src/index.js"],
+      "env": { "MOBAXTERM_INI_PATH": "/Users/你的用户名/Documents/MobaXterm/MobaXterm.ini" }
+    }
+  }
+}
+```
+
+---
+
+## 所有工具
 
 | 工具 | 用途 |
 |---|---|
-| `list_sessions` | 列出会话，支持 `group` / `protocol` / `query` 过滤 |
-| `get_session` | 按 id / 名称 / `分组/名称` 解析单个会话 |
+| `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` 过滤 |
+| `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话 |
 | `ssh_test` | 测试连通性与延迟 |
-| `ssh_exec` | 执行命令，输出默认遮蔽 |
-| `ssh_upload` / `ssh_download` | SFTP 传输，限制在允许的本地目录内 |
-| `reload_sessions` | MobaXterm 中修改会话后重新加载 |
+| `ssh_exec` | 执行远程命令，输出默认遮蔽 |
+| `ssh_upload` / `ssh_download` | SFTP 文件传输，限制在允许的本地目录内 |
+| `reload_sessions` | 在 MobaXterm 里改了会话后重新加载 |
 
-## 环境变量
+---
+
+## 全部环境变量
 
 | 变量 | 含义 |
 |---|---|
+| `MOBAXTERM_MASTER_PASSWORD` | MobaXterm 主密码（本地解密已保存密码） |
+| `MOBAXTERM_CREDENTIALS_FILE` | 凭据文件路径（默认 `~/.mobaxterm-mcp/credentials.json`） |
 | `MOBAXTERM_INI_PATH` | 显式指定 `MobaXterm.ini` 路径 |
-| `MOBAXTERM_SEARCH_PATHS` | 额外搜索路径（`;` 分隔） |
+| `MOBAXTERM_SEARCH_PATHS` | 额外搜索路径（`;` 或 `:` 分隔） |
 | `MOBAXTERM_SSH_KEY` / `MOBAXTERM_SSH_PASSPHRASE` | 私钥认证 |
 | `MOBAXTERM_SSH_PASSWORD` | 密码认证 |
 | `SSH_AUTH_SOCK` | agent 认证 |
 | `MOBAXTERM_SSH_TIMEOUT` | 超时毫秒数（默认 30000） |
 | `MOBAXTERM_REVEAL_SENSITIVE` | `1` 开启明文输出（还需单次调用传 `reveal: true`） |
-| `MOBAXTERM_LOCAL_ROOTS` | SFTP 允许的本地目录（`;` 分隔） |
+| `MOBAXTERM_LOCAL_ROOTS` | SFTP 允许的本地目录（`;` 或 `:` 分隔） |
+
+命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。运行 `node src/index.js --help` 查看中文帮助。
+
+---
+
+## 常见问题
+
+**Q：客户端里看不到 mobaxterm 工具？**
+A：① 确认配置里的路径真实存在；② 配完必须重启客户端；③ Claude Code 用户检查 `CLAUDE_CONFIG_DIR` 是否指向了别的配置目录。
+
+**Q：提示 `AUTH_FAILED` / 认证失败？**
+A：① 确认 `~/.mobaxterm-mcp/credentials.json` 里主密码正确；② 确认该会话在 MobaXterm 里连过并保存了密码；③ 或改用私钥/agent/密码方式。
+
+**Q：提示找不到 MobaXterm.ini？**
+A：用 `MOBAXTERM_INI_PATH` 明确指定路径。参见[上面表格](#mobaxtermini-在哪各种安装方式)。
+
+**Q：Mac 上能用吗？**
+A：能。服务跨平台，只是 MobaXterm 本身没有 Mac 版。把 ini 拷到 Mac 或指定路径即可，参见[macOS 章节](#macos--linux-用户)。
+
+**Q：密码会上传吗？**
+A：不会。所有解密在本地内存完成，不写日志、不回传、不打包。详见[隐私与安全](#隐私与安全)。
+
+---
+
+## 隐私与安全
+
+- **零上传**：无遥测、无外部网络请求；只有你显式触发的 SSH 会话才产生连接。
+- **本地解密**：MobaXterm 保存的密码只用你提供的主密码在本机解密，不发送到任何地方。
+- **内存驻留**：解密后的密码只在内存中，不写文件、不写日志、不通过工具回传。
+- **凭据隔离**：主密码文件位于项目目录之外（`~/.mobaxterm-mcp/`），不会被 git 提交或打包进发布物。
+- **输出遮蔽**：工具默认遮蔽主机与用户名，需显式开启 `MOBAXTERM_REVEAL_SENSITIVE=1` 且单次传 `reveal: true` 才显示明文。
+
+---
 
 ## 许可证
 

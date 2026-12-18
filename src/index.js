@@ -27,10 +27,14 @@ const server = new McpServer({
 });
 
 const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
-const fail = (error) => ({
-  isError: true,
-  content: [{ type: 'text', text: error?.candidates ? JSON.stringify({ error: error.message, candidates: error.candidates }, null, 2) : `Error: ${error.message}` }],
-});
+const fail = (error) => {
+  const payload = error?.candidates
+    ? { error: error.message, candidates: error.candidates }
+    : { error: `Error: ${error.message}` };
+  if (error?.code) payload.code = error.code;
+  if (error?.hint) payload.hint = error.hint;
+  return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+};
 const wrap = (fn) => async (args) => {
   try { return await fn(args); } catch (err) { return fail(err); }
 };

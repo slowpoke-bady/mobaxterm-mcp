@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Client } from 'ssh2';
 
+export const AUTH_HINT = [
+  '请先在 MobaXterm 中打开该会话并保存密码、确认可正常连接；',
+  '但 MCP 出于安全不读取 MobaXterm 加密保存的密码，',
+  '因此仍需在 MCP 环境中提供凭证（MOBAXTERM_SSH_KEY / SSH_AUTH_SOCK / MOBAXTERM_SSH_PASSWORD 三选一）。',
+].join('');
+const isAuthError = (msg = '') => /auth|permission denied|all configured|keyboard-interactive|none/i.test(String(msg));
+
 export function buildAuth(config) {
   const auth = config.auth || {};
   if (auth.privateKeyPath) {
@@ -33,6 +40,10 @@ export function connect(session, config) {
 
     client.once('error', (err) => {
       clearTimeout(timer);
+      if (isAuthError(err.message)) {
+        err.code = 'AUTH_FAILED';
+        err.hint = AUTH_HINT;
+      }
       reject(err);
     });
     client.once('ready', () => {

@@ -44,10 +44,10 @@ test('MCP server lists tools and calls list_sessions with masked fields', async 
 
     const result = await client.callTool({ name: 'list_sessions', arguments: {} });
     const payload = JSON.parse(result.content[0].text);
-    assert.equal(payload.count, 2);
-    assert.equal(payload.reveal, false);
-    assert.ok(payload.sessions.every((s) => !('host' in s)));
-    assert.ok(payload.sessions.every((s) => !JSON.stringify(s).includes('203.0.113.10')));
+    assert.equal(payload.数量, 2);
+    assert.equal(payload.已显示明文, false);
+    assert.ok(payload.会话.every((s) => !('host' in s)));
+    assert.ok(payload.会话.every((s) => !JSON.stringify(s).includes('203.0.113.10')));
   } finally {
     await client.close();
     fs.unlinkSync(ini);

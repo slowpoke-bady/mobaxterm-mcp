@@ -61,34 +61,37 @@ export function loadConfig(argv = []) {
   return config;
 }
 
-export const HELP_TEXT = `mobaxterm-mcp - MobaXterm session & SSH MCP server (local only, no telemetry)
+export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（纯本地，无遥测）
 
-Usage:
-  node src/index.js [options]
+用法：
+  node src/index.js [选项]
 
-Options:
-  -i, --ini <path>        MobaXterm.ini path (default: auto-discover)
-      --search-path <dir> Extra directory to search (repeatable)
-  -k, --key <path>        SSH private key file
-      --passphrase <str>  Private key passphrase
-      --password <str>    SSH password (prefer env var)
-      --agent <path>      SSH agent socket path
-      --timeout <ms>      SSH connect/exec timeout (default 30000)
-  -h, --help              Show this help
+选项：
+  -i, --ini <路径>        MobaXterm.ini 路径（默认自动发现）
+      --search-path <目录> 额外搜索目录（可重复）
+  -k, --key <路径>        SSH 私钥文件
+      --passphrase <字符串> 私钥口令
+      --password <字符串>  SSH 密码（建议改用环境变量）
+      --agent <路径>      SSH agent 套接字路径
+      --timeout <毫秒>    SSH 连接/执行超时（默认 30000）
+  -h, --help              显示本帮助
 
-Environment variables:
-  ${ENV.iniPath}=<path>
-  ${ENV.searchPaths}=<dir1;dir2>
-  ${ENV.sshKeyPath}=<path>
-  ${ENV.sshKeyPassphrase}=<str>
-  ${ENV.sshPassword}=<str>
-  ${ENV.sshAgent}=<path>
-  ${ENV.timeout}=<ms>
+环境变量：
+  ${ENV.iniPath}=<路径>
+  ${ENV.searchPaths}=<目录1;目录2>
+  ${ENV.sshKeyPath}=<路径>
+  ${ENV.sshKeyPassphrase}=<字符串>
+  ${ENV.sshPassword}=<字符串>
+  ${ENV.sshAgent}=<路径>
+  ${ENV.timeout}=<毫秒>
+  MOBAXTERM_MASTER_PASSWORD=<字符串>   MobaXterm 主密码（用于本地解密已保存的会话密码）
+  MOBAXTERM_CREDENTIALS_FILE=<路径>    凭据文件路径（默认 ~/.mobaxterm-mcp/credentials.json）
 
-Security:
-  - No data leaves the machine; stdio MCP only.
-  - MobaXterm encrypted passwords are NEVER read or decrypted.
-  - Credentials are passed via env/CLI/agent and never returned by tools.
+安全说明：
+  - 所有数据仅留在本机；仅通过 stdio 与 MCP 客户端通信，不上传任何互联网。
+  - MobaXterm 保存的密码仅用你提供的主密码在本地解密（来自环境变量或凭据文件）。
+  - 解密后的密码只在内存中，绝不写日志、不写文件、不通过工具回传。
+  - 凭据文件位于项目目录之外，不会被打包或提交。
 `;
 
 export function discoverIni(searchPaths = []) {
@@ -117,7 +120,7 @@ export function discoverIni(searchPaths = []) {
     }
   }
 
-  // Shallow scan of likely roots (depth <= 3), no full-disk traversal.
+  // 只浅层扫描常见根目录（深度 <= 3），不做全盘遍历。
   const roots = [
     os.homedir(),
     ...splitList(process.env.Path || process.env.PATH).map((p) => p.trim().replace(/^"|"$/g, '')),
@@ -141,7 +144,7 @@ export function discoverIni(searchPaths = []) {
           } catch { /* ignore */ }
           continue;
         }
-        // One extra level for portable installs under roots like D:/Software/<MobaXterm dir>/.
+        // 再下探一层，兼容 D:/Software/<MobaXterm 目录>/ 这类便携版安装。
         try {
           if (!fs.statSync(child).isDirectory()) continue;
           for (const sub of fs.readdirSync(child)) {

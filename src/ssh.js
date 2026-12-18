@@ -3,17 +3,17 @@ import path from 'node:path';
 import { Client } from 'ssh2';
 
 export const AUTH_HINT = [
-  '请先在 MobaXterm 中打开该会话并保存密码、确认可正常连接；',
-  '但 MCP 出于安全不读取 MobaXterm 加密保存的密码，',
-  '因此仍需在 MCP 环境中提供凭证（MOBAXTERM_SSH_KEY / SSH_AUTH_SOCK / MOBAXTERM_SSH_PASSWORD 三选一）。',
+  '认证失败。请确认已在 ~/.mobaxterm-mcp/credentials.json 配置正确的 MobaXterm 主密码',
+  '（或 env MOBAXTERM_MASTER_PASSWORD），且该会话已在 MobaXterm 中保存密码；',
+  '也可改用 MOBAXTERM_SSH_KEY / SSH_AUTH_SOCK / MOBAXTERM_SSH_PASSWORD。',
 ].join('');
 const isAuthError = (msg = '') => /auth|permission denied|all configured|keyboard-interactive|none/i.test(String(msg));
 
-export function buildAuth(config) {
+export function buildAuth(config, session) {
   const auth = config.auth || {};
   if (auth.privateKeyPath) {
     if (!fs.existsSync(auth.privateKeyPath)) {
-      throw new Error(`SSH private key not found: ${auth.privateKeyPath}`);
+      throw new Error(`SSH 私钥文件不存在：${auth.privateKeyPath}`);
     }
     return {
       privateKey: fs.readFileSync(auth.privateKeyPath),
@@ -26,16 +26,21 @@ export function buildAuth(config) {
   if (auth.password) {
     return { password: auth.password };
   }
+  // 兜底：使用该会话从 MobaXterm 本地存储解密出的密码。
+  if (session && config.sessionPasswords) {
+    const pwd = config.sessionPasswords.get(session);
+    if (pwd) return { password: pwd };
+  }
   return null;
 }
 
 export function connect(session, config) {
   return new Promise((resolve, reject) => {
     const client = new Client();
-    const auth = buildAuth(config);
+    const auth = buildAuth(config, session);
     const timer = setTimeout(() => {
       client.end();
-      reject(new Error(`SSH connect timeout after ${config.timeoutMs}ms`));
+      reject(new Error(`SSH 连接超时（${config.timeoutMs} 毫秒）`));
     }, config.timeoutMs);
 
     client.once('error', (err) => {
@@ -74,7 +79,7 @@ export function exec(client, command, config) {
       let settled = false;
       const timer = setTimeout(() => {
         stream.close();
-        finish(new Error(`SSH exec timeout after ${config.timeoutMs}ms`));
+        finish(new Error(`SSH 命令执行超时（${config.timeoutMs} 毫秒）`));
       }, config.timeoutMs);
 
       const append = (current, data) => {
@@ -105,7 +110,7 @@ function ensureLocalPath(localPath, roots) {
   const allowed = (roots && roots.length ? roots : [process.cwd()]).map((r) => path.resolve(r));
   const ok = allowed.some((root) => resolved === root || resolved.startsWith(root + path.sep));
   if (!ok) {
-    throw new Error(`Local path outside allowed roots: ${path.basename(resolved)}`);
+    throw new Error(`本地路径超出允许目录范围：${path.basename(resolved)}`);
   }
   return resolved;
 }

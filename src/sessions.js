@@ -16,7 +16,7 @@ export function decodeIni(buffer) {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
   } catch {
-    // MobaXterm on Chinese Windows writes ANSI/GBK.
+    // 中文 Windows 上的 MobaXterm 使用 ANSI/GBK 编码。
     return iconv.decode(buffer, 'gbk');
   }
 }
@@ -37,7 +37,7 @@ function sessionId(group, name, host, port, username) {
 }
 
 function parseBookmarkValue(raw) {
-  // Known format: #icon#icon%host%port%user%... (67 fields observed).
+  // 已知格式：#图标#图标%主机%端口%用户名%...（实测 67 个字段）。
   const fields = raw.split('%');
   if (fields.length < 4) return null;
   const host = fields[1]?.trim();
@@ -124,7 +124,7 @@ export function findSession(sessions, ref) {
   const nameMatches = sessions.filter((s) => s.name === ref || `${s.group}/${s.name}` === ref);
   if (nameMatches.length === 1) return nameMatches[0];
   if (nameMatches.length > 1) {
-    const err = new Error(`Ambiguous session reference: ${maskText(ref)}`);
+    const err = new Error(`会话引用不唯一：${maskText(ref)}`);
     err.candidates = nameMatches.map((s) => publicSession(s));
     throw err;
   }

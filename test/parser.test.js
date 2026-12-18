@@ -53,5 +53,5 @@ test('findSession resolves by id and rejects ambiguous name', () => {
     { id: 'b', name: 'dup', group: 'g2', host: 'h2', port: 22, username: 'u2', protocol: 'ssh' },
   ];
   assert.equal(findSession(sessions, 'a').host, 'h1');
-  assert.throws(() => findSession(sessions, 'dup'), /Ambiguous/);
+  assert.throws(() => findSession(sessions, 'dup'), /不唯一/);
 });

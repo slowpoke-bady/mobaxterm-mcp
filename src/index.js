@@ -113,14 +113,14 @@ async function authorizeAction({ action, detail, userApproved }) {
           method: 'elicitation/create',
           params: {
             mode: 'form',
-            message: `${action}\n${detail}\n是否授权执行？`,
+            message: `是否授权执行？\n${action}\n${detail}`,
             requestedSchema: {
               type: 'object',
               properties: {
                 authorize: {
                   type: 'boolean',
                   title: '授权执行',
-                  description: '切到 Yes 后选择 Accept 回车；否则不会执行',
+                  description: '选 Yes 后 Accept；否则不执行',
                   default: false,
                 },
               },
@@ -263,8 +263,8 @@ server.registerTool('ssh_exec', {
   let approvalSource = '只读白名单';
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
-      action: `请求在会话「${session.name}」上执行需授权的命令`,
-      detail: `命令：${args.command}\n判定原因：${verdict.reasons.join('；')}`,
+      action: `会话「${session.name}」执行命令`,
+      detail: `命令：${args.command}\n原因：${verdict.reasons.join('；')}`,
       userApproved: args.userApproved === true,
     });
     if (!auth.approved) {
@@ -335,7 +335,7 @@ server.registerTool('ssh_upload', {
     原因: ['上传文件属于写操作'],
   };
   const auth = await authorizeAction({
-    action: `请求向会话「${session.name}」上传文件`,
+    action: `会话「${session.name}」上传文件`,
     detail: `本地：${args.localPath}\n远程：${args.remotePath}`,
     userApproved: args.userApproved === true,
   });
@@ -445,8 +445,8 @@ server.registerTool('ssh_batch_exec', {
   let approvalSource = '只读白名单';
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
-      action: `请求在 ${targets.length} 个会话上批量执行需授权的命令`,
-      detail: `目标：${targets.map((s) => s.name).join('、')}\n命令：${args.command}\n判定原因：${verdict.reasons.join('；')}`,
+      action: `${targets.length} 个会话批量执行命令`,
+      detail: `目标：${targets.map((s) => s.name).join('、')}\n命令：${args.command}\n原因：${verdict.reasons.join('；')}`,
       userApproved: args.userApproved === true,
     });
     if (!auth.approved) {
@@ -600,10 +600,10 @@ server.registerTool('ssh_forward', {
 
   const localPortShown = localPort == null ? 0 : localPort;
   const detail = direction === 'remote'
-    ? `方向：远程转发（-R）\n远端监听：${remoteBindHost || '127.0.0.1'}:${remotePort}\n本地目标：${localHost || '127.0.0.1'}:${localPort}\n会话：${session.name}`
-    : `方向：本地转发（-L）\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}\n会话：${session.name}`;
+    ? `远程转发 -R\n远端监听：${remoteBindHost || '127.0.0.1'}:${remotePort}\n本地目标：${localHost || '127.0.0.1'}:${localPort}`
+    : `本地转发 -L\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}`;
   const auth = await authorizeAction({
-    action: `请求在会话「${session.name}」上建立 SSH 端口转发${presetName ? `（预设：${presetName}）` : ''}`,
+    action: `会话「${session.name}」建立端口转发${presetName ? `（${presetName}）` : ''}`,
     detail,
     userApproved: args.userApproved === true,
   });

@@ -30,17 +30,26 @@ function readLegacyMaster(file) {
   }
 }
 
-// 加载主密码：环境变量（临时，不落盘）> 加密凭据文件。旧版明文自动迁移为密文。
+// 检测并迁移手动写入的明文主密码：发现 masterPassword 明文字段就立即改写为密文。
+export function migrateLegacyCredential(file = process.env[ENV_CRED] || CRED_FILE) {
+  const legacy = readLegacyMaster(file);
+  if (!legacy) return { migrated: false, file };
+  try {
+    writeEncryptedCredential(file, legacy);
+    return { migrated: true, file };
+  } catch {
+    return { migrated: false, file };
+  }
+}
+
+// 加载主密码：环境变量（临时，不落盘）> 加密凭据文件。手动写入的明文会自动迁移为密文。
 // 明文只存在于内存中，绝不写日志、不回传工具、不上传网络。
 export function loadMasterPassword() {
   const file = process.env[ENV_CRED] || CRED_FILE;
-  const legacy = readLegacyMaster(file);
-  if (legacy) {
-    try { writeEncryptedCredential(file, legacy); } catch { /* 迁移失败不影响本次运行 */ }
-  }
+  migrateLegacyCredential(file);
   const fromVault = readEncryptedCredential(file);
   const fromEnv = process.env[ENV_MASTER];
-  return (fromEnv && fromEnv.trim()) || fromVault || legacy || null;
+  return (fromEnv && fromEnv.trim()) || fromVault || null;
 }
 
 // 用 MobaXterm 主密码解密一条会话密码。

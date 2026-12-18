@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { encryptVault, decryptVault, writeEncryptedCredential, readEncryptedCredential } from '../src/vault.js';
-import { detectMasterPasswordRequired, verifyMasterPassword } from '../src/credentials.js';
+import { detectMasterPasswordRequired, verifyMasterPassword, migrateLegacyCredential, loadMasterPassword } from '../src/credentials.js';
 
 function encryptEntry(master, plain) {
   const key = crypto.createHash('sha512').update(Buffer.from(master, 'utf8')).digest().subarray(0, 32);
@@ -54,6 +54,31 @@ test('首次检测：识别主密码加密条目并校验主密码', () => {
     assert.equal(verifyMasterPassword(ini, master, decode), true);
     assert.equal(verifyMasterPassword(ini, 'wrong-master', decode), false);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('手动写入明文：使用时自动检测并加密覆盖，明文从文件移除', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moba-migrate-'));
+  const file = path.join(dir, 'credentials.json');
+  const oldCred = process.env.MOBAXTERM_CREDENTIALS_FILE;
+  const oldMaster = process.env.MOBAXTERM_MASTER_PASSWORD;
+  try {
+    fs.writeFileSync(file, JSON.stringify({ masterPassword: 'manual-plaintext-123' }), 'utf8');
+    process.env.MOBAXTERM_CREDENTIALS_FILE = file;
+    delete process.env.MOBAXTERM_MASTER_PASSWORD;
+    const r = migrateLegacyCredential(file);
+    assert.equal(r.migrated, true);
+    const raw = fs.readFileSync(file, 'utf8');
+    assert.ok(!raw.includes('manual-plaintext-123'));
+    assert.ok(raw.includes('ciphertext'));
+    assert.equal(readEncryptedCredential(file), 'manual-plaintext-123');
+    assert.equal(loadMasterPassword(), 'manual-plaintext-123');
+  } finally {
+    if (oldCred === undefined) delete process.env.MOBAXTERM_CREDENTIALS_FILE;
+    else process.env.MOBAXTERM_CREDENTIALS_FILE = oldCred;
+    if (oldMaster === undefined) delete process.env.MOBAXTERM_MASTER_PASSWORD;
+    else process.env.MOBAXTERM_MASTER_PASSWORD = oldMaster;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

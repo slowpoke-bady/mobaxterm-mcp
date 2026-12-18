@@ -13,6 +13,7 @@ import {
   detectMasterPasswordRequired,
   verifyMasterPassword,
   saveEncryptedMasterPassword,
+  migrateLegacyCredential,
 } from './credentials.js';
 
 const config = loadConfig(process.argv.slice(2));
@@ -33,6 +34,10 @@ process.stderr.write(`已从 ${maskText(iniPath)} 加载 ${sessions.length} 个�
 // 首次使用检测：判断 ini 是否需要主密码；若需要但未配置，提示调用「设置主密码」工具。
 const decodeIni = (buf) => iconv.decode(buf, 'gbk');
 const passwordRequirement = detectMasterPasswordRequired(iniPath, decodeIni);
+let migration = migrateLegacyCredential();
+if (migration.migrated) {
+  process.stderr.write('检测到手动写入的明文主密码，已自动加密写入凭据文件\n');
+}
 
 // 若提供了主密码，则在本地从 MobaXterm 加密存储构建「会话 -> 密码」映射（仅内存，不落盘、不上传）
 let masterPassword = loadMasterPassword();
@@ -185,6 +190,15 @@ server.registerTool('credential_status', {
   title: '检查凭证状态',
   description: '首次使用时先调用本工具：检查是否需要 MobaXterm 主密码、是否已安全配置、可解密多少条会话密码。不显示任何密码明文。',
 }, wrap(() => {
+  // 运行期间若又手工写入明文，调用本工具时立即检测并加密
+  const recheck = migrateLegacyCredential();
+  if (recheck.migrated) {
+    migration = recheck;
+    masterPassword = loadMasterPassword();
+    decodedPasswords = loadDecryptedPasswords(iniPath, masterPassword, decodeIni);
+    config.sessionPasswords.size = decodedPasswords.size;
+    process.stderr.write('检测到手工写入的明文主密码，已自动加密写入凭据文件\n');
+  }
   const configured = Boolean(masterPassword);
   return ok({
     需要主密码: passwordRequirement.需要主密码,
@@ -193,6 +207,7 @@ server.registerTool('credential_status', {
     已设置主密码标记: passwordRequirement.主密码标记,
     判断依据: passwordRequirement.依据,
     主密码已配置: configured,
+    启动时发现明文并已加密: migration.migrated,
     可解密会话密码数: decodedPasswords.size,
     存储方式: '密文 + 独立随机密钥文件（AES-256-GCM + scrypt + 本机绑定）',
     下一步: passwordRequirement.需要主密码

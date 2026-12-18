@@ -1,0 +1,10 @@
+node_modules/
+*.local
+.env
+.env.*
+MobaXterm.ini
+*.pem
+*.key
+
+*.log
+.DS_Store

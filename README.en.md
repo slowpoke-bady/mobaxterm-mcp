@@ -51,14 +51,14 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 | **Session management** | Auto-discovers local `MobaXterm.ini` (portable/ZIP, installer, or copied-on-Mac), parses all SSH sessions and groups; filters by group, protocol, name, host, username, port; hot reload after editing sessions; hosts and usernames masked by default |
 | **Auth & credentials** | Detects whether the MobaXterm master password is needed → verifies locally → stores encrypted and decrypts session passwords automatically; supports MobaXterm v25+, ≤v24, legacy unobfuscated-password format, and plaintext; also supports private key / SSH agent / standalone password |
 | **Remote execution** | `ssh_exec` runs remote commands with timeout, output cap and byte-safe truncation; `ssh_batch_exec` runs concurrently across many hosts with per-host results (inspection scenario), one approval covers all targets |
-| **SFTP transfer** | Upload/download support **single files and recursive directories**; local paths restricted to allowed directories; `ssh_list` lists remote directories read-only |
+| **SFTP transfer** | Upload/download support **single files and recursive directories**, plus **resumable transfer** (appends from the transferred offset, skips completed files, disable with `resume=false`); `ssh_list` lists remote directories read-only; local paths restricted to allowed roots with an optional extension whitelist (`MOBAXTERM_LOCAL_EXTENSIONS`) |
 | **Connection reuse** | Built-in connection pool (max 4 connections, 5-minute idle eviction) avoids repeated handshakes; broken connections are dropped and re-established; `ssh_close` closes manually |
-| **SSH tunnels** | `ssh_forward` behaves like `ssh -L`: forwards local `127.0.0.1:port` through a session to a remote target; supports start / list / stop; closed on process exit |
+| **SSH tunnels** | `ssh_forward` supports both local forwarding (`-L`) and remote forwarding (`-R`); can list and start forwarding presets saved in `MobaXterm.ini` `[PortForwarding]`; start / list / stop; loopback bind only; closed on process exit |
 | **Command safety levels** | Whitelist-based 3 levels: read-only queries run directly; everything else (including unknown commands) requires user approval; dangerous commands are permanently denied. Multiline/heredoc/command substitution/shell control structures always require approval |
 | **Approval flow** | Uses MCP elicitation popup when supported; otherwise returns "approval required" without executing, and only runs with `userApproved=true` after explicit user consent in chat |
 | **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
 | **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
-| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 37 automated tests cover parsing, decryption, safety levels, pool and MCP end-to-end |
+| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 42 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding and MCP end-to-end |
 
 ---
 
@@ -107,7 +107,7 @@ npm install
 npm test
 ```
 
-You should see `pass 37`.
+You should see `pass 42`.
 
 > No git? Use "Code" → "Download ZIP" on GitHub, extract, then run `npm install`.
 
@@ -364,17 +364,19 @@ Find node with `which node`.
 
 | Tool | Purpose |
 |---|---|
-| `ssh_upload` | Upload local file or directory recursively via SFTP; requires approval; local path must be within allowed roots |
-| `ssh_download` | Download remote file or directory recursively into allowed local roots |
+| `ssh_upload` | Upload local file or directory recursively via SFTP; requires approval; resumable by default (`resume=false` to disable); local path must be in allowed roots and pass the extension whitelist |
+| `ssh_download` | Download remote file or directory recursively into allowed local roots; resumable by default (`resume=false` to disable) |
 | `ssh_list` | List a remote directory read-only (name/type/size/mtime), default 500, max 5000 entries |
 
 ### Connections, tunnels & audit
 
 | Tool | Purpose |
 |---|---|
-| `ssh_forward` | Local port forwarding (like `ssh -L`): `start` (needs approval), `list`, `stop` (all if `id` omitted); binds `127.0.0.1` only |
+| `ssh_forward` | Port forwarding: local `-L` (`127.0.0.1:port` → session → remote `host:port`) and remote `-R` (listen on remote → local target); `start` (needs approval), `list` (active tunnels + ini presets), `stop` (all if `id` omitted) |
 | `ssh_close` | Close pooled SSH connections (all if `session` omitted) |
 | `audit_tail` | Read recent local audit entries; filter by `limit` and `decision` |
+
+**MobaXterm forwarding presets**: `ssh_forward action=list` also returns rules saved in `MobaXterm.ini` `[PortForwarding]`; start one with `{"action":"start","preset":"<name>"}` — matching session and ports are resolved automatically, and a direct SSH target is used if the rule is not in bookmarks.
 
 **Connection pool**: sessions reuse one SSH connection across calls; default max 4, idle eviction after 5 minutes (`MOBAXTERM_POOL_SIZE` / `MOBAXTERM_POOL_IDLE_MS`); broken connections are discarded and re-handshaked; all closed on process exit.
 
@@ -422,6 +424,7 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 | `MOBAXTERM_POOL_IDLE_MS` | Pool idle eviction ms (default 300000) |
 | `MOBAXTERM_REVEAL_SENSITIVE` | `1` enables unmasked output (still requires `reveal: true` per call) |
 | `MOBAXTERM_LOCAL_ROOTS` | Allowed local roots for SFTP (`;` or `:` separated) |
+| `MOBAXTERM_LOCAL_EXTENSIONS` | Allowed local file extensions for SFTP (e.g. `.log,.txt,.json`; no restriction when unset) |
 
 CLI flags: `--ini`, `--key`, `--passphrase`, `--password`, `--agent`, `--timeout`, `--help`. Run `node src/index.js --help`.
 

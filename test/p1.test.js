@@ -118,12 +118,17 @@ test('SFTP：目录递归上传会创建远程目录并逐个上传文件', asyn
     const calls = { mkdir: [], put: [] };
     const sftp = {
       mkdir: (p, cb) => { calls.mkdir.push(p); cb(null); },
+      stat: (p, cb) => cb(new Error('no such file')),
       fastPut: (local, remote, cb) => { calls.put.push([fs.readFileSync(local, 'utf8'), remote]); cb(null); },
       end: () => {},
     };
     const client = { sftp: (cb) => cb(null, sftp) };
     const r = await upload(client, {}, path.join(root, 'src'), '/remote/x', { localRoots: [root] });
-    assert.deepEqual(r, { uploaded: true, directory: true, files: 2, bytes: 3 });
+    assert.equal(r.uploaded, true);
+    assert.equal(r.directory, true);
+    assert.equal(r.files, 2);
+    assert.equal(r.bytes, 3);
+    assert.equal(r.resume, true);
     assert.ok(calls.mkdir.includes('/remote'));
     assert.ok(calls.mkdir.includes('/remote/x'));
     assert.ok(calls.mkdir.includes('/remote/x/sub'));
@@ -144,7 +149,9 @@ test('SFTP：目录递归下载与列出远程目录', async () => {
       '/rdir/sub/c.txt': 'CCC',
     };
     const sftp = {
-      stat: (p, cb) => cb(null, { isDirectory: () => p === '/rdir', isFile: () => p !== '/rdir' }),
+      stat: (p, cb) => p === '/rdir'
+        ? cb(null, { isDirectory: () => true, isFile: () => false, size: 0 })
+        : (files[p] != null ? cb(null, { isDirectory: () => false, isFile: () => true, size: files[p].length }) : cb(new Error('no such file'))),
       readdir: (p, cb) => {
         if (p === '/rdir') {
           cb(null, [
@@ -163,7 +170,11 @@ test('SFTP：目录递归下载与列出远程目录', async () => {
     };
     const client = { sftp: (cb) => cb(null, sftp) };
     const r = await download(client, {}, '/rdir', path.join(root, 'out'), { localRoots: [root] });
-    assert.deepEqual(r, { downloaded: true, directory: true, files: 2, bytes: 5 });
+    assert.equal(r.downloaded, true);
+    assert.equal(r.directory, true);
+    assert.equal(r.files, 2);
+    assert.equal(r.bytes, 5);
+    assert.equal(r.resume, true);
     assert.equal(fs.readFileSync(path.join(root, 'out', 'b.txt'), 'utf8'), 'BB');
     assert.equal(fs.readFileSync(path.join(root, 'out', 'sub', 'c.txt'), 'utf8'), 'CCC');
 

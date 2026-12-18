@@ -12,6 +12,7 @@ export const ENV = {
   timeout: 'MOBAXTERM_SSH_TIMEOUT',
   reveal: 'MOBAXTERM_REVEAL_SENSITIVE',
   localRoots: 'MOBAXTERM_LOCAL_ROOTS',
+  localExtensions: 'MOBAXTERM_LOCAL_EXTENSIONS',
   auditLog: 'MOBAXTERM_AUDIT_LOG',
 };
 
@@ -56,6 +57,7 @@ export function loadConfig(argv = []) {
       : Number(process.env[ENV.timeout]) || 30000,
     reveal: process.env[ENV.reveal] === '1' || process.env[ENV.reveal] === 'true',
     localRoots: splitList(process.env[ENV.localRoots]),
+    localExtensions: splitList(process.env[ENV.localExtensions]).map((e) => (e.startsWith('.') ? e : `.${e}`).toLowerCase()),
     maxOutputBytes: 262144,
     help: Boolean(cli.help),
   };
@@ -90,6 +92,7 @@ export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（�
   MOBAXTERM_AUDIT_LOG=<路径>           审计日志路径（默认 ~/.mobaxterm-mcp/audit.log）
   MOBAXTERM_POOL_SIZE=<数字>           连接池最大复用连接数（默认 4）
   MOBAXTERM_POOL_IDLE_MS=<毫秒>        连接池空闲回收时间（默认 300000）
+  MOBAXTERM_LOCAL_EXTENSIONS=<扩展名列表>  允许通过 SFTP 上传/下载的本地文件扩展名（如 .log,.txt,.json；不设则不限制）
 
 安全说明：
   - 所有数据仅留在本机；仅通过 stdio 与 MCP 客户端通信，不上传任何互联网。

@@ -94,6 +94,65 @@ export function loadSessions(iniPath) {
   return parseSessions(decodeIni(fs.readFileSync(iniPath)));
 }
 
+// 解析 [PortForwarding] 段，格式示例：
+// 0000.名称=本地;root@1.2.3.4:22;10.0.0.5:3306;8886;0;未选择 SSH 密钥;;未选择代理;0
+// 字段：类型;SSH目标(user@host:port);远端目标(host:port);本地端口;...
+export function parseForwards(iniText) {
+  const forwards = [];
+  let section = '';
+  for (const line of iniText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const header = trimmed.match(/^\[([^\]]+)\]\s*$/);
+    if (header) { section = header[1]; continue; }
+    if (!/^PortForwarding$/i.test(section)) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) continue;
+    const rawKey = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1);
+    const fields = value.split(';');
+    if (fields.length < 4) continue;
+    const name = rawKey.replace(/^\d+\./, '').trim() || rawKey;
+    const typeText = fields[0].trim();
+    const direction = /远程|remote/i.test(typeText) ? 'remote' : 'local';
+    const sshMatch = fields[1].trim().match(/^(?:([^@]+)@)?(.+):(\d+)$/);
+    const targetMatch = fields[2].trim().match(/^(.+):(\d+)$/);
+    if (!sshMatch || !targetMatch) continue;
+    const localPort = Number(fields[3]);
+    if (!Number.isFinite(localPort) || localPort < 0 || localPort > 65535) continue;
+    forwards.push({
+      id: 'pf-' + crypto.createHash('sha256').update(rawKey + '\u0000' + value).digest('hex').slice(0, 10),
+      name,
+      direction,
+      sshUsername: sshMatch[1] || '',
+      sshHost: sshMatch[2],
+      sshPort: Number(sshMatch[3]),
+      remoteHost: targetMatch[1],
+      remotePort: Number(targetMatch[2]),
+      localPort,
+    });
+  }
+  return forwards;
+}
+
+export function loadForwards(iniPath) {
+  try {
+    return parseForwards(decodeIni(fs.readFileSync(iniPath)));
+  } catch {
+    return [];
+  }
+}
+
+export function publicForward(forward, reveal = false) {
+  if (reveal) return { ...forward };
+  return {
+    ...forward,
+    name: maskText(forward.name),
+    sshHost: maskText(forward.sshHost),
+    sshUsername: forward.sshUsername ? '***' : '',
+    remoteHost: maskText(forward.remoteHost),
+  };
+}
+
 export function maskText(value) {
   if (!value) return '';
   return String(value)

@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import iconv from 'iconv-lite';
 import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
-import { filterSessions, findSession, loadSessions, maskText, publicSession } from './sessions.js';
+import { filterSessions, findSession, loadForwards, loadSessions, maskText, publicForward, publicSession } from './sessions.js';
 import { connect, download, exec, listRemote, upload } from './ssh.js';
 import { classifyCommand } from './safety.js';
 import { appendAudit, tailAudit, sanitizeAuditText } from './audit.js';
@@ -34,6 +34,7 @@ if (!iniPath) {
 }
 
 let sessions = loadSessions(iniPath);
+let iniForwards = loadForwards(iniPath);
 process.stderr.write(`已从 ${maskText(iniPath)} 加载 ${sessions.length} 个会话\n`);
 
 // 首次使用检测：判断 ini 是否需要主密码；若需要但未配置，提示调用「设置主密码」工具。
@@ -299,6 +300,7 @@ server.registerTool('ssh_upload', {
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     localPath: z.string().describe('本地文件路径（须在允许目录内）'),
     remotePath: z.string().describe('远程目标路径'),
+    resume: z.boolean().optional().describe('是否断点续传，默认 true：远端已有同名部分文件时从末尾追加，已完整则跳过'),
     userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该上传时传 true（仅用于客户端不支持弹窗授权的兜底）'),
   }),
 }, wrap(async (args) => {
@@ -324,7 +326,7 @@ server.registerTool('ssh_upload', {
   let client;
   try {
     client = await pool.get(session, config);
-    const result = await upload(client, session, args.localPath, args.remotePath, config);
+    const result = await upload(client, session, args.localPath, args.remotePath, { ...config, resume: args.resume !== false });
     appendAudit({ ...auditBase, 决策: '已执行', 授权来源: auth.source || '用户授权', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
     return ok(result);
   } catch (err) {
@@ -341,6 +343,7 @@ server.registerTool('ssh_download', {
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     remotePath: z.string().describe('远程文件路径'),
     localPath: z.string().describe('本地保存路径（须在允许目录内）'),
+    resume: z.boolean().optional().describe('是否断点续传，默认 true：本地已有同名部分文件时从断点追加，已完整则跳过'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
@@ -354,7 +357,7 @@ server.registerTool('ssh_download', {
   let client;
   try {
     client = await pool.get(session, config);
-    const result = await download(client, session, args.remotePath, args.localPath, config);
+    const result = await download(client, session, args.remotePath, args.localPath, { ...config, resume: args.resume !== false });
     appendAudit({ ...auditBase, 决策: '已执行', 授权来源: '下载到允许目录（只读远端）', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
     return ok(result);
   } catch (err) {
@@ -482,54 +485,135 @@ server.registerTool('ssh_batch_exec', {
 }));
 
 server.registerTool('ssh_forward', {
-  title: 'SSH 本地端口转发（隧道）',
-  description: '等价于 ssh -L：把本地 127.0.0.1 端口的流量经指定会话转发到远端网络可访问的 host:port。action=start 建立隧道（需用户授权）、list 查看、stop 停止（不传 id 则停止全部）。本地监听地址仅允许 127.0.0.1；隧道随服务进程退出自动关闭。示例：{"action":"start","session":"跳板机","remoteHost":"10.0.0.5","remotePort":3306}。',
+  title: 'SSH 端口转发（隧道）',
+  description: '支持本地转发（等价 ssh -L）与远程转发（等价 ssh -R）。local：把本机 127.0.0.1:localPort 经会话转发到 remoteHost:remotePort（本地监听需授权）；remote：在远端 remoteBindHost:remotePort 监听并转发回本机 localHost:localPort（需授权）。可直接用 preset 指定 MobaXterm.ini [PortForwarding] 中保存的转发规则（名称或 id），自动匹配对应会话与端口。action=list 返回运行中的隧道与 ini 中的预设规则。示例：{"action":"list"}、{"action":"start","preset":"楼宇经济-nacos"}、{"action":"start","session":"跳板机","remoteHost":"10.0.0.5","remotePort":3306}、{"action":"start","direction":"remote","session":"跳板机","remotePort":13306,"localPort":3306}、{"action":"stop","id":"f1a2b3c4"}。',
   inputSchema: z.object({
-    action: z.enum(['start', 'list', 'stop']).describe('操作类型'),
-    session: z.string().optional().describe('action=start 时必填：会话 id / 名称 /「分组/名称」'),
-    localPort: z.number().int().optional().describe('本地监听端口（0-65535，0 或省略表示自动分配）'),
-    remoteHost: z.string().optional().describe('远端目标主机，默认 127.0.0.1'),
-    remotePort: z.number().int().optional().describe('action=start 时必填：远端目标端口（1-65535）'),
+    action: z.enum(['start', 'list', 'stop']).describe('操作类型：start 建立 / list 查看 / stop 停止'),
+    direction: z.enum(['local', 'remote']).optional().describe('转发方向：local（默认，等价 -L）或 remote（等价 -R）'),
+    preset: z.string().optional().describe('MobaXterm.ini 中保存的转发规则名称或 id（start 时可用，自动匹配会话与端口）'),
+    session: z.string().optional().describe('会话 id / 名称 /「分组/名称」；使用 preset 时可省略'),
+    localPort: z.number().int().optional().describe('local：本地监听端口（0 或省略表示自动分配）；remote：本地目标端口（必填）'),
+    localHost: z.string().optional().describe('仅 remote：本地目标主机，默认 127.0.0.1'),
+    remoteHost: z.string().optional().describe('仅 local：远端目标主机，默认 127.0.0.1'),
+    remoteBindHost: z.string().optional().describe('仅 remote：远端监听地址，默认 127.0.0.1（出于安全仅允许回环地址）'),
+    remotePort: z.number().int().optional().describe('local：远端目标端口（必填）；remote：远端监听端口（必填）'),
     id: z.string().optional().describe('action=stop 时指定隧道 id；省略则停止全部'),
+    reveal: z.boolean().optional().describe('list 时仅在服务端允许时显示未遮蔽的预设主机/用户名'),
     userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权建立隧道时传 true'),
   }),
 }, wrap(async (args) => {
+  const reveal = Boolean(args.reveal && config.reveal);
   if (args.action === 'list') {
-    return ok({ 隧道数: forwarder.size(), 隧道: forwarder.list() });
+    return ok({
+      隧道数: forwarder.size(),
+      隧道: forwarder.list(),
+      ini预设数: iniForwards.length,
+      ini预设: iniForwards.map((f) => publicForward(f, reveal)),
+      说明: 'ini 预设来自 MobaXterm.ini 的 [PortForwarding] 段，可用 ssh_forward action=start preset=<名称或id> 启动；启动前请确认该规则对应的会话已在本服务会话列表中。',
+    });
   }
   if (args.action === 'stop') {
     const r = await forwarder.stop(args.id);
     if (r.已停止 > 0) appendAudit({ 工具: 'ssh_forward', 决策: '已执行', 说明: `停止隧道 ${args.id || '全部'}（${r.已停止} 条）` });
     return ok(r);
   }
-  if (!args.session) throw new Error('action=start 时必须提供 session');
-  if (args.remotePort == null) throw new Error('action=start 时必须提供 remotePort');
-  const session = resolve(args);
+
+  // 解析参数：preset 优先，从 ini 规则填充缺省值
+  let direction = args.direction || 'local';
+  let sessionRef = args.session;
+  let localPort = args.localPort;
+  let localHost = args.localHost;
+  let remoteHost = args.remoteHost;
+  let remoteBindHost = args.remoteBindHost;
+  let remotePort = args.remotePort;
+  let presetName;
+  let synthetic = null;
+  if (args.preset) {
+    const preset = iniForwards.find((f) => f.id === args.preset || f.name === args.preset);
+    if (!preset) throw new Error(`未找到转发预设：${maskText(args.preset)}（可用 ssh_forward action=list 查看）`);
+    presetName = preset.name;
+    direction = args.direction || preset.direction;
+    remotePort = remotePort ?? preset.remotePort;
+    localPort = localPort ?? (preset.localPort || (direction === 'local' ? 0 : undefined));
+    if (preset.direction === 'local') {
+      remoteHost = remoteHost || preset.remoteHost;
+      localHost = localHost || '127.0.0.1';
+    } else {
+      remoteBindHost = remoteBindHost || preset.remoteHost;
+      localHost = localHost || preset.remoteHost;
+      localPort = args.localPort ?? preset.localPort;
+    }
+    if (!sessionRef) {
+      const matched = sessions.find((s) => s.host === preset.sshHost && s.port === preset.sshPort && (!preset.sshUsername || s.username === preset.sshUsername));
+      sessionRef = matched ? matched.id : `__synthetic__:${preset.sshHost}:${preset.sshPort}:${preset.sshUsername}`;
+      if (!matched) {
+        // 允许连接未在书签中保存的 ini 转发目标（仍使用本地已解密的密码映射）
+        synthetic = {
+          id: 'pf_' + preset.id,
+          name: preset.name,
+          group: '/PortForwarding',
+          host: preset.sshHost,
+          port: preset.sshPort,
+          username: preset.sshUsername,
+          protocol: 'ssh',
+        };
+      }
+    }
+  }
+
+  let session;
+  if (args.session || (sessionRef && !sessionRef.startsWith('__synthetic__:'))) {
+    session = resolve({ session: sessionRef });
+  } else if (synthetic) {
+    session = synthetic;
+  } else {
+    throw new Error('action=start 时必须提供 session 或 preset');
+  }
   if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
-  const remoteHost = args.remoteHost || '127.0.0.1';
-  const localPort = args.localPort == null ? 0 : args.localPort;
+  if (direction === 'remote') {
+    if (remotePort == null) throw new Error('远端转发（remote）必须提供 remotePort（远端监听端口）');
+    if (localPort == null) throw new Error('远端转发（remote）必须提供 localPort（本地目标端口）');
+  } else if (remotePort == null) {
+    throw new Error('本地转发（local）必须提供 remotePort（远端目标端口）');
+  }
+
+  const localPortShown = localPort == null ? 0 : localPort;
+  const detail = direction === 'remote'
+    ? `方向：远程转发（-R）\n远端监听：${remoteBindHost || '127.0.0.1'}:${remotePort}\n本地目标：${localHost || '127.0.0.1'}:${localPort}\n会话：${session.name}`
+    : `方向：本地转发（-L）\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}\n会话：${session.name}`;
   const auth = await authorizeAction({
-    action: `请求在会话「${session.name}」上建立 SSH 本地端口转发`,
-    detail: `本地监听：127.0.0.1:${localPort}（0 为自动分配）\n转发目标：${remoteHost}:${args.remotePort}`,
+    action: `请求在会话「${session.name}」上建立 SSH 端口转发${presetName ? `（预设：${presetName}）` : ''}`,
+    detail,
     userApproved: args.userApproved === true,
   });
   if (!auth.approved) {
-    appendAudit({ 工具: 'ssh_forward', 会话: auditSession(session), 命令: `forward 127.0.0.1:${localPort} -> ${remoteHost}:${args.remotePort}`, 决策: '未授权-未执行', 授权来源: '无' });
+    appendAudit({ 工具: 'ssh_forward', 会话: auditSession(session), 命令: `forward ${direction} ${detail.replace(/\n/g, '；')}`, 决策: '未授权-未执行', 授权来源: '无' });
     return ok({ 已执行: false, 需要授权: true, 说明: auth.message });
   }
-  const meta = await forwarder.start({
-    session, config, localHost: '127.0.0.1', localPort, remoteHost, remotePort: args.remotePort,
-  });
+  const meta = direction === 'remote'
+    ? await forwarder.start({
+        direction: 'remote', session, config,
+        remoteBindHost: remoteBindHost || '127.0.0.1', remotePort,
+        localHost: localHost || '127.0.0.1', localPort,
+      })
+    : await forwarder.start({
+        direction: 'local', session, config,
+        localHost: '127.0.0.1', localPort: localPortShown,
+        remoteHost: remoteHost || '127.0.0.1', remotePort,
+      });
   appendAudit({
     工具: 'ssh_forward', 会话: auditSession(session),
-    命令: `forward ${meta.本地监听} -> ${meta.远端目标}（隧道 ${meta.id}）`,
+    命令: `forward ${meta.方向} ${meta.方向 === 'remote' ? `${meta.远端监听} -> ${meta.本地目标}` : `${meta.本地监听} -> ${meta.远端目标}`}（隧道 ${meta.id}）`,
     决策: '已执行', 授权来源: auth.source || '用户授权',
   });
   return ok({
     已执行: true,
     授权来源: auth.source || '用户授权',
     ...meta,
-    说明: '隧道已建立，连接本机 本地监听 地址即可经该会话访问远端目标；不再使用时调用 ssh_forward action=stop 停止。',
+    ...(presetName ? { 预设: presetName } : {}),
+    说明: meta.方向 === 'remote'
+      ? '远程隧道已建立：在远端主机连接「远端监听」地址的流量会经该会话转发到本机「本地目标」。不再使用时调用 ssh_forward action=stop 停止。'
+      : '本地隧道已建立：连接本机「本地监听」地址即可经该会话访问「远端目标」。不再使用时调用 ssh_forward action=stop 停止。',
   });
 }));
 
@@ -640,7 +724,8 @@ server.registerTool('reload_sessions', {
   description: '在 MobaXterm 中修改会话后，重新读取 MobaXterm.ini。',
 }, wrap(() => {
   sessions = loadSessions(iniPath);
-  return ok({ 数量: sessions.length });
+  iniForwards = loadForwards(iniPath);
+  return ok({ 数量: sessions.length, 转发预设数: iniForwards.length });
 }));
 
 const shutdown = () => {

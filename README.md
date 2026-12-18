@@ -51,14 +51,14 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | **会话管理** | 自动发现本机 `MobaXterm.ini`（便携版/解压版、安装包版、Mac 拷贝版均可），解析全部 SSH 会话与分组；支持按分组、协议、名称、主机、用户名、端口多条件筛选；改了会话可热重载；主机与用户名默认脱敏 |
 | **认证与凭据** | 自动检测是否需要 MobaXterm 主密码 → 本地校验 → 加密保存并自动解密会话密码；兼容 MobaXterm v25+、≤v24、旧版无主密码混淆、明文四种格式；也支持私钥 / SSH agent / 独立密码三种传统认证 |
 | **远程执行** | `ssh_exec` 执行远程命令，带超时中断、输出上限、按字节截断不乱码；`ssh_batch_exec` 多台并发执行并逐台汇总（巡检场景），一次授权覆盖全部目标 |
-| **SFTP 文件传输** | 上传/下载支持**单文件与目录递归**，本地路径限制在允许目录内；`ssh_list` 只读列远程目录 |
+| **SFTP 文件传输** | 上传/下载支持**单文件与目录递归**、**断点续传**（按已传字节追加，完整则跳过，`resume=false` 可关）；`ssh_list` 只读列远程目录；本地路径限制在允许目录内，可再按扩展名白名单过滤（`MOBAXTERM_LOCAL_EXTENSIONS`） |
 | **连接复用** | 内置连接池（默认最多 4 条、空闲 5 分钟回收），同一会话重复调用免去重复握手；连接异常自动丢弃重建；`ssh_close` 手动关闭 |
-| **SSH 隧道** | `ssh_forward` 等价 `ssh -L`，把本地 `127.0.0.1:端口` 经指定会话转发到远端网络；支持 start / list / stop，随进程退出自动关闭 |
+| **SSH 隧道** | `ssh_forward` 同时支持本地转发（`-L`）与远程转发（`-R`）；可读取并使用 MobaXterm.ini `[PortForwarding]` 段保存的转发预设；支持 start / list / stop，仅允许回环监听，随进程退出自动关闭 |
 | **命令安全分级** | 白名单制三级：只读查询直接放行；其余一切（含未知命令）需用户授权；危险命令永久拒绝。多行/heredoc/命令替换/shell 控制结构一律需授权 |
 | **授权机制** | 优先走 MCP 弹窗授权（elicitation）；客户端不支持弹窗时返回「需要授权」且不执行，用户对话中明确同意后才可 `userApproved=true` 执行 |
 | **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
-| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；37 项自动化测试覆盖解析、解密、安全分级、连接池、MCP 端到端 |
+| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；42 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发与 MCP 端到端 |
 
 ---
 
@@ -111,7 +111,7 @@ npm install
 npm test
 ```
 
-看到 `pass 37` 之类的输出即成功。
+看到 `pass 42` 之类的输出即成功。
 
 > 不会用 git？直接到 GitHub 页面点 "Code" → "Download ZIP"，解压后进入目录执行 `npm install`。
 
@@ -382,17 +382,19 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 
 | 工具 | 用途 |
 |---|---|
-| `ssh_upload` | SFTP 上传本地文件或目录（目录递归创建并上传）；属于写操作，需用户授权；本地路径须在允许目录内 |
-| `ssh_download` | SFTP 下载远程文件或目录（目录递归下载）到允许的本地目录 |
+| `ssh_upload` | SFTP 上传本地文件或目录（目录递归创建并上传）；属于写操作，需用户授权；默认断点续传（`resume=false` 关闭）；本地路径须在允许目录与扩展名白名单内 |
+| `ssh_download` | SFTP 下载远程文件或目录（目录递归下载）到允许的本地目录；默认断点续传（`resume=false` 关闭） |
 | `ssh_list` | 只读列出远程目录内容（名称/类型/大小/修改时间），默认 500 条、最多 5000 条 |
 
 ### 连接、隧道与审计
 
 | 工具 | 用途 |
 |---|---|
-| `ssh_forward` | 本地端口转发（等价 `ssh -L`）：`action=start` 建立（需授权）、`list` 查看、`stop` 停止（不传 `id` 停全部）；仅监听 `127.0.0.1` |
+| `ssh_forward` | 端口转发：本地转发 `-L`（本机 `127.0.0.1:端口` → 经会话 → 远端 `host:port`）与远程转发 `-R`（远端监听 → 回本机目标）；`action=start` 建立（需授权）、`list` 查看运行中隧道与 ini 预设、`stop` 停止（不传 `id` 停全部） |
 | `ssh_close` | 关闭连接池中复用的 SSH 连接（不传 `session` 则全部关闭） |
 | `audit_tail` | 查看本地审计日志（已执行 / 未授权-未执行 / 拒绝 / 执行失败），支持 `limit` 与 `decision` 过滤 |
+
+**MobaXterm 转发预设**：`ssh_forward action=list` 会列出 `MobaXterm.ini` `[PortForwarding]` 段中保存的规则（如 `楼宇经济-nacos`），用 `{"action":"start","preset":"楼宇经济-nacos"}` 即可启动——自动匹配对应会话、端口；会话不在书签时也会按规则中的 SSH 目标直连。预设是本地转发时对应 `-L`。
 
 **连接池说明**：同一会话的多次调用复用一条 SSH 连接，默认最多 4 条、空闲 5 分钟自动回收（`MOBAXTERM_POOL_SIZE` / `MOBAXTERM_POOL_IDLE_MS` 可调）；连接异常或执行失败会自动丢弃并在下次调用时重新握手；服务退出时统一关闭。
 
@@ -440,6 +442,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `MOBAXTERM_POOL_IDLE_MS` | 连接池空闲回收时间毫秒（默认 300000） |
 | `MOBAXTERM_REVEAL_SENSITIVE` | `1` 开启明文输出（还需单次调用传 `reveal: true`） |
 | `MOBAXTERM_LOCAL_ROOTS` | SFTP 允许的本地目录（`;` 或 `:` 分隔） |
+| `MOBAXTERM_LOCAL_EXTENSIONS` | SFTP 允许的本地文件扩展名白名单（如 `.log,.txt,.json`；不设则不限制） |
 
 命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。运行 `node src/index.js --help` 查看中文帮助。
 

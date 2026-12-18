@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { Client } from 'ssh2';
 
 export const AUTH_HINT = [
@@ -204,6 +205,23 @@ function ensureLocalPath(localPath, roots) {
   return resolved;
 }
 
+// 扩展名白名单校验（仅对文件生效；目录本身不校验，逐个文件校验）
+function ensureLocalExtension(filePath, extensions) {
+  if (!extensions || !extensions.length) return;
+  const ext = path.extname(filePath).toLowerCase();
+  if (!ext || !extensions.includes(ext)) {
+    throw new Error(`本地文件扩展名不在允许列表内（允许：${extensions.join('、')}）：${path.basename(filePath)}`);
+  }
+}
+
+export function validateLocalFile(localPath, config) {
+  const resolved = ensureLocalPath(localPath, config.localRoots);
+  let st = null;
+  try { st = fs.statSync(resolved); } catch { /* 文件可能尚未创建（下载目标） */ }
+  if (!st || st.isFile()) ensureLocalExtension(resolved, config.localExtensions);
+  return resolved;
+}
+
 function sftpFor(client) {
   return new Promise((resolve, reject) => {
     client.sftp((err, s) => (err ? reject(err) : resolve(s)));
@@ -259,27 +277,83 @@ async function walkRemote(sftp, dir, base = dir, depth = 0) {
   return out;
 }
 
+// 单文件上传（支持断点续传：远端已有部分文件时从末尾追加）
+async function putFile(sftp, local, remote, localSize, resume) {
+  if (resume !== false) {
+    const remoteSt = await statP(sftp, remote).catch(() => null);
+    if (remoteSt && remoteSt.isFile()) {
+      if (localSize > 0 && remoteSt.size === localSize) {
+        return { bytes: 0, resumed: true, skipped: true, offset: localSize };
+      }
+      if (remoteSt.size > 0 && remoteSt.size < localSize) {
+        await pipeline(
+          fs.createReadStream(local, { start: remoteSt.size }),
+          sftp.createWriteStream(remote, { flags: 'a' }),
+        );
+        return { bytes: localSize - remoteSt.size, resumed: true, skipped: false, offset: remoteSt.size };
+      }
+    }
+  }
+  await fastPutP(sftp, local, remote);
+  return { bytes: localSize, resumed: false, skipped: false, offset: 0 };
+}
+
+// 单文件下载（支持断点续传：本地已有部分文件时从末尾追加）
+async function getFile(sftp, remote, local, remoteSize, resume) {
+  if (resume !== false) {
+    let localSize = 0;
+    try { localSize = fs.statSync(local).size; } catch { /* 本地尚无文件 */ }
+    if (remoteSize > 0 && localSize === remoteSize) {
+      return { bytes: 0, resumed: true, skipped: true, offset: localSize };
+    }
+    if (localSize > 0 && localSize < remoteSize) {
+      await pipeline(
+        sftp.createReadStream(remote, { start: localSize }),
+        fs.createWriteStream(local, { flags: 'a' }),
+      );
+      return { bytes: remoteSize - localSize, resumed: true, skipped: false, offset: localSize };
+    }
+  }
+  await fastGetP(sftp, remote, local);
+  return { bytes: remoteSize, resumed: false, skipped: false, offset: 0 };
+}
+
 // 上传：本地是文件则单文件上传；是目录则递归创建远程目录并逐文件上传
 export async function upload(client, session, localPath, remotePath, config) {
   const local = ensureLocalPath(localPath, config.localRoots);
   const st = fs.statSync(local);
+  const resume = config.resume !== false;
   const sftp = await sftpFor(client);
   try {
     if (st.isDirectory()) {
       const files = await walkLocal(local);
+      if (config.localExtensions && config.localExtensions.length) {
+        const rejected = files.filter((f) => {
+          const ext = path.extname(f.local).toLowerCase();
+          return !ext || !config.localExtensions.includes(ext);
+        });
+        if (rejected.length) {
+          throw new Error(`目录内有 ${rejected.length} 个文件扩展名不在允许列表内（允许：${config.localExtensions.join('、')}）：${rejected.slice(0, 5).map((f) => f.rel).join('、')}`);
+        }
+      }
       await ensureRemoteDir(sftp, remotePath);
       let bytes = 0;
+      let resumed = 0;
+      let skipped = 0;
       for (const f of files) {
         const target = `${remotePath.replace(/\/+$/, '')}/${f.rel}`;
         const sub = target.slice(0, target.lastIndexOf('/'));
         if (sub) await ensureRemoteDir(sftp, sub);
-        await fastPutP(sftp, f.local, target);
-        bytes += f.size;
+        const r = await putFile(sftp, f.local, target, f.size, resume);
+        bytes += r.bytes;
+        if (r.resumed) resumed += 1;
+        if (r.skipped) skipped += 1;
       }
-      return { uploaded: true, directory: true, files: files.length, bytes };
+      return { uploaded: true, directory: true, files: files.length, bytes, resumedFiles: resumed, skippedFiles: skipped, resume };
     }
-    await fastPutP(sftp, local, remotePath);
-    return { uploaded: true, bytes: st.size };
+    ensureLocalExtension(local, config.localExtensions);
+    const r = await putFile(sftp, local, remotePath, st.size, resume);
+    return { uploaded: true, bytes: r.bytes, resumed: r.resumed, skipped: r.skipped, offset: r.offset, resume };
   } finally {
     try { sftp.end(); } catch { /* 忽略 */ }
   }
@@ -288,21 +362,40 @@ export async function upload(client, session, localPath, remotePath, config) {
 // 下载：远程是文件则单文件下载；远程是目录则递归下载到本地目录
 export async function download(client, session, remotePath, localPath, config) {
   const local = ensureLocalPath(localPath, config.localRoots);
+  const resume = config.resume !== false;
   const sftp = await sftpFor(client);
   try {
     const st = await statP(sftp, remotePath).catch(() => null);
     if (st && st.isDirectory()) {
       const files = await walkRemote(sftp, remotePath);
+      if (config.localExtensions && config.localExtensions.length) {
+        const rejected = files.filter((f) => {
+          const ext = path.extname(f.remote).toLowerCase();
+          return !ext || !config.localExtensions.includes(ext);
+        });
+        if (rejected.length) {
+          throw new Error(`远程目录内有 ${rejected.length} 个文件扩展名不在允许列表内（允许：${config.localExtensions.join('、')}）：${rejected.slice(0, 5).map((f) => f.rel).join('、')}`);
+        }
+      }
+      let bytes = 0;
+      let resumed = 0;
+      let skipped = 0;
       for (const f of files) {
         const target = path.join(local, ...f.rel.split('/'));
+        ensureLocalExtension(target, config.localExtensions);
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        await fastGetP(sftp, f.remote, target);
+        const r = await getFile(sftp, f.remote, target, f.size, resume);
+        bytes += r.bytes;
+        if (r.resumed) resumed += 1;
+        if (r.skipped) skipped += 1;
       }
-      return { downloaded: true, directory: true, files: files.length, bytes: files.reduce((a, b) => a + b.size, 0) };
+      return { downloaded: true, directory: true, files: files.length, bytes, resumedFiles: resumed, skippedFiles: skipped, resume };
     }
+    ensureLocalExtension(local, config.localExtensions);
     fs.mkdirSync(path.dirname(local), { recursive: true });
-    await fastGetP(sftp, remotePath, local);
-    return { downloaded: true, bytes: fs.statSync(local).size };
+    const remoteSize = st ? st.size : 0;
+    const r = await getFile(sftp, remotePath, local, remoteSize, resume);
+    return { downloaded: true, bytes: r.bytes, resumed: r.resumed, skipped: r.skipped, offset: r.offset, resume };
   } finally {
     try { sftp.end(); } catch { /* 忽略 */ }
   }

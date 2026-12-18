@@ -42,6 +42,9 @@ function run(command, args, options = {}) {
 
 function fail(message, result) {
   console.error(`\n${message}`);
+  if (result) {
+    console.error(`退出码：${result.status}，信号：${result.signal || '无'}${result.error ? `，错误：${result.error.message}` : ''}`);
+  }
   if (result && result.stderr) console.error(result.stderr.trim().slice(0, 2000));
   if (result && result.stdout) console.error(result.stdout.trim().slice(0, 1000));
   process.exit(1);
@@ -99,15 +102,20 @@ if (isMac) {
 }
 
 const postjectCli = path.join(root, 'node_modules', 'postject', 'dist', 'cli.js');
-const inject = run(process.execPath, [
+const postjectArgs = [
   postjectCli,
   exePath,
   'NODE_SEA_BLOB',
   blobPath,
   '--sentinel-fuse',
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
-  '--overwrite',
-], { capture: true });
+];
+if (isMac) {
+  // macOS 必须指定 Mach-O 段名，否则注入后的二进制启动即被系统终止
+  postjectArgs.push('--macho-segment-name', 'NODE_SEA');
+}
+postjectArgs.push('--overwrite');
+const inject = run(process.execPath, postjectArgs, { capture: true });
 if (inject.status !== 0) fail('postject 注入失败', inject);
 
 if (isMac) {

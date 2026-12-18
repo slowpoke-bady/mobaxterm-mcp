@@ -6,6 +6,7 @@ import iconv from 'iconv-lite';
 import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { findSession, loadSessions, maskText, publicSession } from './sessions.js';
 import { connect, download, exec, upload } from './ssh.js';
+import { classifyCommand } from './safety.js';
 import {
   loadMasterPassword,
   loadDecryptedPasswords,
@@ -81,6 +82,51 @@ const resolve = (args) => {
   return session;
 };
 
+// 需授权操作的确认流程：
+// 1) 客户端支持 MCP elicitation 时，弹窗让用户勾选授权（推荐）；
+// 2) 不支持时返回“需要授权”，只有用户明确同意后调用方带 userApproved=true 才能执行；
+// 3) 用户拒绝/取消时直接不执行。
+async function authorizeAction({ action, detail, userApproved }) {
+  let caps;
+  try { caps = server.server.getClientCapabilities?.(); } catch { caps = undefined; }
+  if (caps?.elicitation && typeof server.server.elicitInput === 'function') {
+    let res = null;
+    try {
+      res = await server.server.elicitInput({
+        message: `${action}\n${detail}\n\n是否授权执行？未勾选授权则不会执行任何操作。`,
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            authorize: { type: 'boolean', title: '授权执行该操作', description: '勾选并确认后才会真正执行', default: false },
+          },
+          required: ['authorize'],
+        },
+      });
+    } catch {
+      res = null; // 声明支持但实际调用失败 → 走兜底流程
+    }
+    if (res) {
+      const approved = res.action === 'accept' && res.content?.authorize === true;
+      if (approved) {
+        process.stderr.write(`用户已通过弹窗授权：${action}\n`);
+        return { approved: true };
+      }
+      return {
+        approved: false,
+        message: res.action === 'cancel' ? '用户取消了授权，操作未执行。' : '用户未授权该操作，未执行。',
+      };
+    }
+  }
+  if (userApproved === true) {
+    process.stderr.write(`用户已在对话中授权：${action}\n`);
+    return { approved: true };
+  }
+  return {
+    approved: false,
+    message: '该操作不是只读查询，需要用户授权后才可执行。当前客户端不支持弹窗授权：请把操作内容与原因展示给用户，得到用户明确同意后，再带 userApproved=true 重新调用；未获同意前不要执行。',
+  };
+}
+
 server.registerTool('list_sessions', {
   title: '列出 MobaXterm 会话',
   description: '列出 MobaXterm.ini 中的会话。主机与用户名默认遮蔽，仅当 reveal=true 且服务端允许时才显示明文。',
@@ -129,15 +175,38 @@ server.registerTool('ssh_test', {
 
 server.registerTool('ssh_exec', {
   title: '执行远程命令',
-  description: '在 MobaXterm 会话上通过 SSH 执行命令。输出默认遮蔽，除非 reveal=true。',
+  description: '在 MobaXterm 会话上通过 SSH 执行命令。安全分级：只读查询命令直接执行；改动类命令需要用户授权；危险命令（如 rm -rf /、mkfs、关机、curl|sh）永久拒绝。输出默认遮蔽，除非 reveal=true。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     command: z.string().describe('要在远程主机执行的命令'),
     reveal: z.boolean().optional(),
+    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该命令时传 true（仅用于客户端不支持弹窗授权的兜底）'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
   if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
+
+  const verdict = classifyCommand(args.command);
+  if (verdict.level === 'deny') {
+    throw new Error(`已拒绝执行危险命令（${verdict.reasons.join('；')}），此类命令永不允许执行。`);
+  }
+  if (verdict.level === 'confirm') {
+    const auth = await authorizeAction({
+      action: `请求在会话「${session.name}」上执行需授权的命令`,
+      detail: `命令：${args.command}\n判定原因：${verdict.reasons.join('；')}`,
+      userApproved: args.userApproved === true,
+    });
+    if (!auth.approved) {
+      return ok({
+        已执行: false,
+        需要授权: true,
+        命令: args.command,
+        原因: verdict.reasons,
+        说明: auth.message,
+      });
+    }
+  }
+
   const client = await connect(session, config);
   try {
     const result = await exec(client, args.command, config);
@@ -155,14 +224,23 @@ server.registerTool('ssh_exec', {
 
 server.registerTool('ssh_upload', {
   title: '通过 SFTP 上传文件',
-  description: '把本地文件上传到远程会话。本地路径必须在允许的目录范围内。',
+  description: '把本地文件上传到远程会话。属于写操作，需要用户授权。本地路径必须在允许的目录范围内。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     localPath: z.string().describe('本地文件路径（须在允许目录内）'),
     remotePath: z.string().describe('远程目标路径'),
+    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该上传时传 true（仅用于客户端不支持弹窗授权的兜底）'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
+  const auth = await authorizeAction({
+    action: `请求向会话「${session.name}」上传文件`,
+    detail: `本地：${args.localPath}\n远程：${args.remotePath}`,
+    userApproved: args.userApproved === true,
+  });
+  if (!auth.approved) {
+    return ok({ 已执行: false, 需要授权: true, 说明: auth.message });
+  }
   const client = await connect(session, config);
   try {
     return ok(await upload(client, session, args.localPath, args.remotePath, config));

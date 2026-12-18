@@ -356,9 +356,28 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` 过滤 |
 | `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话 |
 | `ssh_test` | 测试连通性与延迟 |
-| `ssh_exec` | 执行远程命令，输出默认遮蔽 |
-| `ssh_upload` / `ssh_download` | SFTP 文件传输，限制在允许的本地目录内 |
+| `ssh_exec` | 执行远程命令：只读查询直接执行，改动类命令需用户授权，危险命令拒绝 |
+| `ssh_upload` / `ssh_download` | SFTP 文件传输；上传需用户授权，下载限制在允许的本地目录内 |
 | `reload_sessions` | 在 MobaXterm 里改了会话后重新加载 |
+
+---
+
+## 命令安全策略（三级分级）
+
+`ssh_exec` 的每条命令在执行前都会在本地做静态分级（`src/safety.js`），不依赖远程主机：
+
+| 级别 | 范围 | 行为 |
+|---|---|---|
+| **放行（只读查询）** | 查看/诊断类：`ls`、`cat`、`grep`、`find`（不带删除/执行参数）、`ps`、`top`、`df`、`du`、`uname`、`ip addr`、`ss`、`systemctl status`、`journalctl`、`docker ps/logs`、`kubectl get`、`git status/log/diff`、`curl`（GET）、`python3 --version` 等；以及它们的管道/`&&`/`||` 组合 | 直接执行，无需授权 |
+| **需授权（改动类）** | 不在只读白名单内的一切操作：`rm`（非系统路径）、`mkdir`、`cp`、`mv`、`chmod`、`sed -i`、服务启停、安装软件、容器创建/删除、运行脚本/解释器、写文件重定向 `>`、命令替换 `$(...)`、后台 `&`、`ssh`/`scp` 等 | 先向用户请求授权（见下），同意后才执行，否则不执行 |
+| **拒绝（危险命令）** | `rm -rf /`、`rm -rf ~`、`rm --no-preserve-root`、`mkfs`/`wipefs`/`shred`、`dd of=/dev/…`、写块设备、关机/重启/`systemctl reboot|poweroff`、`curl|sh`/`wget|bash`、改 `/etc/passwd` 等账号文件、`chmod -R 777 /`、fork 炸弹、`kill -9 1` | **永不允许，任何授权都不执行** |
+
+**授权方式**：
+
+1. **弹窗授权（优先）**：客户端支持 MCP 交互（elicitation）时，服务会发起授权请求，由你在客户端界面勾选「授权执行该操作」后才执行；拒绝或取消则不执行。
+2. **对话授权（兜底）**：客户端不支持弹窗时，工具返回 `需要授权=true, 已执行=false` 并列出命令与原因，不执行任何操作；只有你在对话中明确同意后，AI 才能带 `userApproved=true` 重新调用并执行。
+
+> 上传文件（`ssh_upload`）同样属于改动操作，需走上述授权流程。只读查询的管道/串联命令逐段审查，任一段不是只读即降级为「需授权」；命令替换、反引号、写重定向、后台执行都会触发授权。
 
 ---
 

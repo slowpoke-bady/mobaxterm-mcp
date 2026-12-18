@@ -88,6 +88,8 @@ export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（�
   MOBAXTERM_MASTER_PASSWORD=<字符串>   MobaXterm 主密码（用于本地解密已保存的会话密码）
   MOBAXTERM_CREDENTIALS_FILE=<路径>    凭据文件路径（默认 ~/.mobaxterm-mcp/credentials.json）
   MOBAXTERM_AUDIT_LOG=<路径>           审计日志路径（默认 ~/.mobaxterm-mcp/audit.log）
+  MOBAXTERM_POOL_SIZE=<数字>           连接池最大复用连接数（默认 4）
+  MOBAXTERM_POOL_IDLE_MS=<毫秒>        连接池空闲回收时间（默认 300000）
 
 安全说明：
   - 所有数据仅留在本机；仅通过 stdio 与 MCP 客户端通信，不上传任何互联网。

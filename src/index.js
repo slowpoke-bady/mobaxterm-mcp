@@ -4,10 +4,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import iconv from 'iconv-lite';
 import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
-import { findSession, loadSessions, maskText, publicSession } from './sessions.js';
-import { connect, download, exec, upload } from './ssh.js';
+import { filterSessions, findSession, loadSessions, maskText, publicSession } from './sessions.js';
+import { connect, download, exec, listRemote, upload } from './ssh.js';
 import { classifyCommand } from './safety.js';
 import { appendAudit, tailAudit, sanitizeAuditText } from './audit.js';
+import { createPool } from './pool.js';
+import { createForwardManager } from './forward.js';
 import {
   loadMasterPassword,
   loadDecryptedPasswords,
@@ -63,6 +65,15 @@ const server = new McpServer({
   name: 'mobaxterm-mcp',
   version: '1.0.0',
 });
+
+// 连接复用池 + 空闲回收 + 端口转发管理器（隧道使用独立连接，随隧道关闭而断开）
+const pool = createPool({
+  max: Number(process.env.MOBAXTERM_POOL_SIZE) || 4,
+  idleMs: Number(process.env.MOBAXTERM_POOL_IDLE_MS) || 5 * 60 * 1000,
+});
+const poolSweeper = setInterval(() => pool.sweep(), 60 * 1000);
+if (poolSweeper.unref) poolSweeper.unref();
+const forwarder = createForwardManager({ connectFn: connect });
 
 // 成功响应统一序列化；失败响应输出中文错误与引导，且不含任何敏感值
 const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
@@ -130,22 +141,19 @@ async function authorizeAction({ action, detail, userApproved }) {
 
 server.registerTool('list_sessions', {
   title: '列出 MobaXterm 会话',
-  description: '列出 MobaXterm.ini 中的会话。主机与用户名默认遮蔽，仅当 reveal=true 且服务端允许时才显示明文。',
+  description: '列出 MobaXterm.ini 中的会话，支持多条件筛选（全部为不区分大小写的子串匹配，端口为精确匹配）。主机与用户名默认遮蔽，仅当 reveal=true 且服务端允许时才显示明文。示例：{"group":"虚拟机"}、{"host":"192.168.2","port":22}、{"query":"mysql"}。',
   inputSchema: z.object({
     group: z.string().optional().describe('按分组筛选（子串匹配，不区分大小写）'),
     protocol: z.string().optional().describe('按协议筛选，例如 ssh'),
     query: z.string().optional().describe('按会话名称搜索'),
+    host: z.string().optional().describe('按主机地址/IP 子串筛选（仅用于匹配，输出仍按 reveal 规则遮蔽）'),
+    username: z.string().optional().describe('按登录用户名子串筛选（仅用于匹配，输出仍遮蔽）'),
+    port: z.number().int().optional().describe('按端口精确筛选，例如 22 / 3389'),
     reveal: z.boolean().optional().describe('仅在服务端允许时显示未遮蔽的主机/用户名'),
   }),
 }, wrap((args) => {
   const reveal = Boolean(args.reveal && config.reveal);
-  const needle = (args.query || '').toLowerCase();
-  const groupNeedle = (args.group || '').toLowerCase();
-  const filtered = sessions.filter((s) =>
-    (!args.protocol || s.protocol === args.protocol.toLowerCase()) &&
-    (!groupNeedle || s.group.toLowerCase().includes(groupNeedle)) &&
-    (!needle || s.name.toLowerCase().includes(needle))
-  );
+  const filtered = filterSessions(sessions, args);
   return ok({ 数量: filtered.length, 已显示明文: reveal, 会话: filtered.map((s) => publicSession(s, reveal)) });
 }));
 
@@ -185,6 +193,20 @@ const auditSession = (session) => ({
   主机: maskText(session.host),
   端口: session.port,
 });
+
+// 并发受限的任务映射（用于批量执行）
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runner = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, runner));
+  return results;
+}
 
 server.registerTool('ssh_exec', {
   title: '执行远程命令',
@@ -239,7 +261,7 @@ server.registerTool('ssh_exec', {
   const started = Date.now();
   let client;
   try {
-    client = await connect(session, config);
+    client = await pool.get(session, config);
     const result = await exec(client, args.command, { ...config, timeoutMs, maxOutputBytes });
     const reveal = Boolean(args.reveal && config.reveal);
     const out = {
@@ -258,6 +280,7 @@ server.registerTool('ssh_exec', {
     });
     return ok({ ...out, 超时毫秒: timeoutMs, 输出上限字节: maxOutputBytes });
   } catch (err) {
+    if (client) pool.invalidate(session.id);
     appendAudit({
       ...auditBase,
       决策: '执行失败',
@@ -266,14 +289,12 @@ server.registerTool('ssh_exec', {
       耗时毫秒: Date.now() - started,
     });
     throw err;
-  } finally {
-    if (client) client.end();
   }
 }));
 
 server.registerTool('ssh_upload', {
   title: '通过 SFTP 上传文件',
-  description: '把本地文件上传到远程会话。属于写操作，需要用户授权。本地路径必须在允许的目录范围内。',
+  description: '把本地文件或目录上传到远程会话（目录会递归创建远端目录并逐个上传文件）。属于写操作，需要用户授权。本地路径必须在允许的目录范围内（默认当前工作目录，可用 MOBAXTERM_LOCAL_ROOTS 配置）。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     localPath: z.string().describe('本地文件路径（须在允许目录内）'),
@@ -302,21 +323,20 @@ server.registerTool('ssh_upload', {
   const started = Date.now();
   let client;
   try {
-    client = await connect(session, config);
+    client = await pool.get(session, config);
     const result = await upload(client, session, args.localPath, args.remotePath, config);
     appendAudit({ ...auditBase, 决策: '已执行', 授权来源: auth.source || '用户授权', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
     return ok(result);
   } catch (err) {
+    if (client) pool.invalidate(session.id);
     appendAudit({ ...auditBase, 决策: '执行失败', 授权来源: auth.source || '用户授权', 错误: err.message, 耗时毫秒: Date.now() - started });
     throw err;
-  } finally {
-    if (client) client.end();
   }
 }));
 
 server.registerTool('ssh_download', {
   title: '通过 SFTP 下载文件',
-  description: '把远程文件下载到允许目录内的本地路径。',
+  description: '把远程文件或目录下载到允许目录内的本地路径（目录会递归下载）。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
     remotePath: z.string().describe('远程文件路径'),
@@ -333,16 +353,200 @@ server.registerTool('ssh_download', {
   const started = Date.now();
   let client;
   try {
-    client = await connect(session, config);
+    client = await pool.get(session, config);
     const result = await download(client, session, args.remotePath, args.localPath, config);
     appendAudit({ ...auditBase, 决策: '已执行', 授权来源: '下载到允许目录（只读远端）', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
     return ok(result);
   } catch (err) {
+    if (client) pool.invalidate(session.id);
     appendAudit({ ...auditBase, 决策: '执行失败', 错误: err.message, 耗时毫秒: Date.now() - started });
     throw err;
-  } finally {
-    if (client) client.end();
   }
+}));
+
+server.registerTool('ssh_list', {
+  title: '列出远程目录',
+  description: '通过 SFTP 列出远程目录内容（只读，无需授权）。只返回名称/类型/大小/修改时间，不读取文件内容。示例：{"session":"虚拟机/root","path":"/var/log","limit":100}。',
+  inputSchema: z.object({
+    session: z.string().describe('会话 id、名称，或「分组/名称」'),
+    path: z.string().optional().describe('远程目录路径，默认 "."（当前用户家目录）'),
+    limit: z.number().int().optional().describe('最多返回条目数（默认 500，最大 5000）'),
+  }),
+}, wrap(async (args) => {
+  const session = resolve(args);
+  if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
+  let client;
+  try {
+    client = await pool.get(session, config);
+    return ok(await listRemote(client, args.path || '.', args.limit || 500));
+  } catch (err) {
+    if (client) pool.invalidate(session.id);
+    throw err;
+  }
+}));
+
+server.registerTool('ssh_batch_exec', {
+  title: '批量执行远程命令',
+  description: '在多台会话上并发执行同一条命令并逐台汇总结果（巡检场景）。安全分级与 ssh_exec 完全一致：只读白名单命令直接执行；其余命令需一次授权（覆盖全部目标）；危险命令直接拒绝。sessions 省略时默认对全部 SSH 会话执行。示例：{"sessions":["虚拟机/root","虚拟机/yjs"],"command":"uptime && df -h /"}。',
+  inputSchema: z.object({
+    sessions: z.array(z.string()).optional().describe('目标会话列表（id / 名称 /「分组/名称」）；省略则对全部 SSH 会话执行'),
+    command: z.string().describe('要执行的命令（单行，所有目标相同）'),
+    concurrency: z.number().int().optional().describe('并发数（1-16，默认 4）'),
+    timeoutMs: z.number().int().optional().describe('单台超时毫秒数（1000-600000）'),
+    maxBytes: z.number().int().optional().describe('单台 stdout/stderr 各自最大字节数（1024-10485760）'),
+    reveal: z.boolean().optional(),
+    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该批量命令时传 true'),
+  }),
+}, wrap(async (args) => {
+  const targets = args.sessions && args.sessions.length
+    ? [...new Set(args.sessions.map((ref) => resolve({ session: ref }).id))].map((id) => sessions.find((s) => s.id === id))
+    : sessions.filter((s) => s.protocol === 'ssh');
+  if (!targets.length) throw new Error('没有可执行的 SSH 会话目标');
+  const timeoutMs = clampNumber(args.timeoutMs, 1000, 600000, config.timeoutMs);
+  const maxOutputBytes = clampNumber(args.maxBytes, 1024, 10 * 1024 * 1024, config.maxOutputBytes);
+  const concurrency = clampNumber(args.concurrency, 1, 16, 4);
+  const verdict = classifyCommand(args.command);
+  const safeCommand = sanitizeAuditText(args.command, maskText);
+  const auditBase = {
+    工具: 'ssh_batch_exec',
+    命令: safeCommand,
+    分级: verdict.level,
+    原因: verdict.reasons,
+    目标数: targets.length,
+  };
+  if (verdict.level === 'deny') {
+    appendAudit({ ...auditBase, 决策: '拒绝', 授权来源: '策略' });
+    throw new Error(`已拒绝执行危险命令（${verdict.reasons.join('；')}），此类命令永不允许执行。`);
+  }
+  let approvalSource = '只读白名单';
+  if (verdict.level === 'confirm') {
+    const auth = await authorizeAction({
+      action: `请求在 ${targets.length} 个会话上批量执行需授权的命令`,
+      detail: `目标：${targets.map((s) => s.name).join('、')}\n命令：${args.command}\n判定原因：${verdict.reasons.join('；')}`,
+      userApproved: args.userApproved === true,
+    });
+    if (!auth.approved) {
+      appendAudit({ ...auditBase, 决策: '未授权-未执行', 授权来源: '无' });
+      return ok({ 已执行: false, 需要授权: true, 目标数: targets.length, 命令: args.command, 原因: verdict.reasons, 说明: auth.message });
+    }
+    approvalSource = auth.source || '用户授权';
+  }
+
+  const started = Date.now();
+  const reveal = Boolean(args.reveal && config.reveal);
+  const results = await mapLimit(targets, concurrency, async (s) => {
+    const t0 = Date.now();
+    const brief = { id: s.id, 名称: s.name, 端口: s.port };
+    let client;
+    try {
+      client = await pool.get(s, config);
+      const r = await exec(client, args.command, { ...config, timeoutMs, maxOutputBytes });
+      appendAudit({
+        工具: 'ssh_batch_exec', 会话: auditSession(s), 命令: safeCommand, 分级: verdict.level, 原因: verdict.reasons,
+        决策: '已执行', 授权来源: approvalSource, 退出码: r.exitCode, 耗时毫秒: Date.now() - t0,
+      });
+      return {
+        会话: brief,
+        成功: r.exitCode === 0,
+        退出码: r.exitCode,
+        耗时毫秒: Date.now() - t0,
+        输出已截断: Boolean(r.truncated),
+        stdout: reveal ? r.stdout : maskText(r.stdout),
+        stderr: reveal ? r.stderr : maskText(r.stderr),
+      };
+    } catch (err) {
+      if (client) pool.invalidate(s.id);
+      appendAudit({
+        工具: 'ssh_batch_exec', 会话: auditSession(s), 命令: safeCommand, 分级: verdict.level, 原因: verdict.reasons,
+        决策: '执行失败', 授权来源: approvalSource, 错误: err.message, 耗时毫秒: Date.now() - t0,
+      });
+      const item = { 会话: brief, 成功: false, 错误: err.message, 耗时毫秒: Date.now() - t0 };
+      if (err.code) item.代码 = err.code;
+      if (err.hint) item.提示 = err.hint;
+      return item;
+    }
+  });
+  const succeeded = results.filter((r) => r.成功 === true).length;
+  return ok({
+    命令: args.command,
+    分级: verdict.level,
+    授权来源: approvalSource,
+    并发: concurrency,
+    目标数: targets.length,
+    成功数: succeeded,
+    失败数: targets.length - succeeded,
+    总耗时毫秒: Date.now() - started,
+    reveal,
+    结果: results,
+  });
+}));
+
+server.registerTool('ssh_forward', {
+  title: 'SSH 本地端口转发（隧道）',
+  description: '等价于 ssh -L：把本地 127.0.0.1 端口的流量经指定会话转发到远端网络可访问的 host:port。action=start 建立隧道（需用户授权）、list 查看、stop 停止（不传 id 则停止全部）。本地监听地址仅允许 127.0.0.1；隧道随服务进程退出自动关闭。示例：{"action":"start","session":"跳板机","remoteHost":"10.0.0.5","remotePort":3306}。',
+  inputSchema: z.object({
+    action: z.enum(['start', 'list', 'stop']).describe('操作类型'),
+    session: z.string().optional().describe('action=start 时必填：会话 id / 名称 /「分组/名称」'),
+    localPort: z.number().int().optional().describe('本地监听端口（0-65535，0 或省略表示自动分配）'),
+    remoteHost: z.string().optional().describe('远端目标主机，默认 127.0.0.1'),
+    remotePort: z.number().int().optional().describe('action=start 时必填：远端目标端口（1-65535）'),
+    id: z.string().optional().describe('action=stop 时指定隧道 id；省略则停止全部'),
+    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权建立隧道时传 true'),
+  }),
+}, wrap(async (args) => {
+  if (args.action === 'list') {
+    return ok({ 隧道数: forwarder.size(), 隧道: forwarder.list() });
+  }
+  if (args.action === 'stop') {
+    const r = await forwarder.stop(args.id);
+    if (r.已停止 > 0) appendAudit({ 工具: 'ssh_forward', 决策: '已执行', 说明: `停止隧道 ${args.id || '全部'}（${r.已停止} 条）` });
+    return ok(r);
+  }
+  if (!args.session) throw new Error('action=start 时必须提供 session');
+  if (args.remotePort == null) throw new Error('action=start 时必须提供 remotePort');
+  const session = resolve(args);
+  if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
+  const remoteHost = args.remoteHost || '127.0.0.1';
+  const localPort = args.localPort == null ? 0 : args.localPort;
+  const auth = await authorizeAction({
+    action: `请求在会话「${session.name}」上建立 SSH 本地端口转发`,
+    detail: `本地监听：127.0.0.1:${localPort}（0 为自动分配）\n转发目标：${remoteHost}:${args.remotePort}`,
+    userApproved: args.userApproved === true,
+  });
+  if (!auth.approved) {
+    appendAudit({ 工具: 'ssh_forward', 会话: auditSession(session), 命令: `forward 127.0.0.1:${localPort} -> ${remoteHost}:${args.remotePort}`, 决策: '未授权-未执行', 授权来源: '无' });
+    return ok({ 已执行: false, 需要授权: true, 说明: auth.message });
+  }
+  const meta = await forwarder.start({
+    session, config, localHost: '127.0.0.1', localPort, remoteHost, remotePort: args.remotePort,
+  });
+  appendAudit({
+    工具: 'ssh_forward', 会话: auditSession(session),
+    命令: `forward ${meta.本地监听} -> ${meta.远端目标}（隧道 ${meta.id}）`,
+    决策: '已执行', 授权来源: auth.source || '用户授权',
+  });
+  return ok({
+    已执行: true,
+    授权来源: auth.source || '用户授权',
+    ...meta,
+    说明: '隧道已建立，连接本机 本地监听 地址即可经该会话访问远端目标；不再使用时调用 ssh_forward action=stop 停止。',
+  });
+}));
+
+server.registerTool('ssh_close', {
+  title: '关闭复用的 SSH 连接',
+  description: '关闭连接池中复用的 SSH 连接（不传 session 则全部关闭）。连接池默认保留最多 4 条连接、空闲 5 分钟自动回收；连接异常或执行失败会自动丢弃并重新握手。',
+  inputSchema: z.object({
+    session: z.string().optional().describe('指定会话 id / 名称 /「分组/名称」；省略则关闭全部复用连接'),
+  }),
+}, wrap((args) => {
+  if (args.session) {
+    const s = resolve(args);
+    const closed = pool.invalidate(s.id);
+    return ok({ 已关闭: closed ? 1 : 0, 说明: closed ? '已关闭该会话的复用连接，下次调用会重新握手。' : '该会话当前没有复用连接。' });
+  }
+  const closed = pool.closeAll();
+  return ok({ 已关闭: closed, 剩余连接数: pool.stats().当前连接数 });
 }));
 
 server.registerTool('audit_tail', {
@@ -439,7 +643,12 @@ server.registerTool('reload_sessions', {
   return ok({ 数量: sessions.length });
 }));
 
-process.on('SIGINT', () => { server.close().finally(() => process.exit(0)); });
-process.on('SIGTERM', () => { server.close().finally(() => process.exit(0)); });
+const shutdown = () => {
+  try { pool.closeAll(); } catch { /* 忽略 */ }
+  forwarder.stop().catch(() => {});
+  server.close().finally(() => process.exit(0));
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 await server.connect(new StdioServerTransport());

@@ -117,6 +117,23 @@ export function publicSession(session, reveal = false) {
   };
 }
 
+// 多条件筛选：名称/分组/主机/用户名均为不区分大小写的子串匹配；端口为精确匹配
+export function filterSessions(sessions, filters = {}) {
+  const needle = String(filters.query || '').toLowerCase();
+  const groupNeedle = String(filters.group || '').toLowerCase();
+  const hostNeedle = String(filters.host || '').toLowerCase();
+  const userNeedle = String(filters.username || '').toLowerCase();
+  const port = filters.port == null || filters.port === '' ? null : Number(filters.port);
+  return sessions.filter((s) =>
+    (!filters.protocol || s.protocol === String(filters.protocol).toLowerCase()) &&
+    (!groupNeedle || s.group.toLowerCase().includes(groupNeedle)) &&
+    (!needle || s.name.toLowerCase().includes(needle)) &&
+    (!hostNeedle || s.host.toLowerCase().includes(hostNeedle)) &&
+    (!userNeedle || (s.username || '').toLowerCase().includes(userNeedle)) &&
+    (port == null || s.port === port)
+  );
+}
+
 export function findSession(sessions, ref) {
   if (!ref) return null;
   const exact = sessions.find((s) => s.id === ref);

@@ -8,3 +8,5 @@ MobaXterm.ini
 
 *.log
 .DS_Store
+
+.openidea/

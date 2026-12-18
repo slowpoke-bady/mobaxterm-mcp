@@ -356,28 +356,35 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` 过滤 |
 | `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话 |
 | `ssh_test` | 测试连通性与延迟 |
-| `ssh_exec` | 执行远程命令：只读查询直接执行，改动类命令需用户授权，危险命令拒绝 |
+| `ssh_exec` | 执行远程命令：只读白名单直接执行，其余（含未知命令）需授权，危险命令拒绝；支持 `timeoutMs` / `maxBytes` |
 | `ssh_upload` / `ssh_download` | SFTP 文件传输；上传需用户授权，下载限制在允许的本地目录内 |
+| `audit_tail` | 查看本地审计日志（执行/授权/拒绝记录，命令已脱敏） |
 | `reload_sessions` | 在 MobaXterm 里改了会话后重新加载 |
 
 ---
 
-## 命令安全策略（三级分级）
+## 命令安全策略（白名单制 + 三级分级）
 
 `ssh_exec` 的每条命令在执行前都会在本地做静态分级（`src/safety.js`），不依赖远程主机：
 
 | 级别 | 范围 | 行为 |
 |---|---|---|
-| **放行（只读查询）** | 查看/诊断类：`ls`、`cat`、`grep`、`find`（不带删除/执行参数）、`ps`、`top`、`df`、`du`、`uname`、`ip addr`、`ss`、`systemctl status`、`journalctl`、`docker ps/logs`、`kubectl get`、`git status/log/diff`、`curl`（GET）、`python3 --version` 等；以及它们的管道/`&&`/`||` 组合 | 直接执行，无需授权 |
-| **需授权（改动类）** | 不在只读白名单内的一切操作：`rm`（非系统路径）、`mkdir`、`cp`、`mv`、`chmod`、`sed -i`、服务启停、安装软件、容器创建/删除、运行脚本/解释器、写文件重定向 `>`、命令替换 `$(...)`、后台 `&`、`ssh`/`scp` 等 | 先向用户请求授权（见下），同意后才执行，否则不执行 |
+| **放行（只读白名单）** | 显式白名单内的查看/诊断命令：`ls`、`cat`、`grep`、`find`（不带删除/执行参数）、`ps`、`top`、`df`、`du`、`uname`、`ip addr`、`ss`、`systemctl status`、`journalctl`、`docker ps/logs`、`kubectl get`、`git status/log/diff`、`curl`（GET）、`python3 --version` 等；会写文件的命令（`sort -o`、`uniq 输入 输出`、`tree -o`、`xxd 输入 输出`、`ifconfig 网卡 up`、`arp -d`、`swapon` 等）参数不在白名单则降级；以及它们安全的管道/`&&`/`||` 组合 | 直接执行，无需授权 |
+| **需授权（其余一切）** | **不在白名单内的一律需授权**（含未知命令、`tar`、`unzip`、`rsync` 等）、多行输入/heredoc、命令替换 `$(...)`/反引号、进程替换、shell 控制结构（`if`/`for`/`while`/`eval`/`source`…）、未闭合引号、写重定向 `>`、后台 `&`；以及 `rm`（非系统路径）、`mkdir`、`cp`、`mv`、`chmod`、`sed -i`、服务启停、装包、容器创建/删除、解释器、`ssh`/`scp` 等 | 先向用户请求授权（见下），同意后才执行，否则不执行 |
 | **拒绝（危险命令）** | `rm -rf /`、`rm -rf ~`、`rm --no-preserve-root`、`mkfs`/`wipefs`/`shred`、`dd of=/dev/…`、写块设备、关机/重启/`systemctl reboot|poweroff`、`curl|sh`/`wget|bash`、改 `/etc/passwd` 等账号文件、`chmod -R 777 /`、fork 炸弹、`kill -9 1` | **永不允许，任何授权都不执行** |
+
+> 白名单策略是「默认拒绝」：新命令或带新参数的命令不会被误放行，只会触发一次授权。
+
+**超时与输出限制**：`ssh_exec` 默认 30 秒超时（可用 `timeoutMs` 覆盖，范围 1000–600000 毫秒；也可用 `MOBAXTERM_SSH_TIMEOUT` 改默认），超时会先发 `KILL` 信号再断开通道；`stdout`/`stderr` 各自上限 256 KB（可用 `maxBytes` 覆盖，范围 1 KB–10 MB），按字节截断并标记 `truncated: true`，不会截出乱码。交互式命令（`top`、`vim`、`less`）不适用。
 
 **授权方式**：
 
 1. **弹窗授权（优先）**：客户端支持 MCP 交互（elicitation）时，服务会发起授权请求，由你在客户端界面勾选「授权执行该操作」后才执行；拒绝或取消则不执行。
 2. **对话授权（兜底）**：客户端不支持弹窗时，工具返回 `需要授权=true, 已执行=false` 并列出命令与原因，不执行任何操作；只有你在对话中明确同意后，AI 才能带 `userApproved=true` 重新调用并执行。
 
-> 上传文件（`ssh_upload`）同样属于改动操作，需走上述授权流程。只读查询的管道/串联命令逐段审查，任一段不是只读即降级为「需授权」；命令替换、反引号、写重定向、后台执行都会触发授权。
+**审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写。
+
+> 上传文件（`ssh_upload`）同样属于改动操作，需走上述授权流程。只读查询的管道/串联命令逐段审查，任一段不是只读即降级为「需授权」。
 
 ---
 
@@ -387,6 +394,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 |---|---|
 | `MOBAXTERM_MASTER_PASSWORD` | MobaXterm 主密码（本地解密已保存密码） |
 | `MOBAXTERM_CREDENTIALS_FILE` | 凭据文件路径（默认 `~/.mobaxterm-mcp/credentials.json`） |
+| `MOBAXTERM_AUDIT_LOG` | 审计日志路径（默认 `~/.mobaxterm-mcp/audit.log`） |
 | `MOBAXTERM_INI_PATH` | 显式指定 `MobaXterm.ini` 路径 |
 | `MOBAXTERM_SEARCH_PATHS` | 额外搜索路径（`;` 或 `:` 分隔） |
 | `MOBAXTERM_SSH_KEY` / `MOBAXTERM_SSH_PASSPHRASE` | 私钥认证 |

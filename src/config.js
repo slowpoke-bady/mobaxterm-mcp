@@ -12,6 +12,7 @@ export const ENV = {
   timeout: 'MOBAXTERM_SSH_TIMEOUT',
   reveal: 'MOBAXTERM_REVEAL_SENSITIVE',
   localRoots: 'MOBAXTERM_LOCAL_ROOTS',
+  auditLog: 'MOBAXTERM_AUDIT_LOG',
 };
 
 
@@ -86,11 +87,14 @@ export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（�
   ${ENV.timeout}=<毫秒>
   MOBAXTERM_MASTER_PASSWORD=<字符串>   MobaXterm 主密码（用于本地解密已保存的会话密码）
   MOBAXTERM_CREDENTIALS_FILE=<路径>    凭据文件路径（默认 ~/.mobaxterm-mcp/credentials.json）
+  MOBAXTERM_AUDIT_LOG=<路径>           审计日志路径（默认 ~/.mobaxterm-mcp/audit.log）
 
 安全说明：
   - 所有数据仅留在本机；仅通过 stdio 与 MCP 客户端通信，不上传任何互联网。
   - MobaXterm 保存的密码仅用你提供的主密码在本地解密（来自环境变量或凭据文件）。
   - 解密后的密码只在内存中，绝不写日志、不写文件、不通过工具回传。
+  - 命令安全采用白名单制：只读白名单直接执行，其余（含未知命令）需授权，危险命令永久拒绝。
+  - 每次执行/授权/拒绝都会写入本地审计日志（命令已脱敏，不含密码）。
   - 凭据文件位于项目目录之外，不会被打包或提交。
 `;
 

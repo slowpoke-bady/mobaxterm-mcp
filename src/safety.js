@@ -9,26 +9,36 @@ const SYSTEM_ROOTS = [
   '/opt', '/proc', '/root', '/sbin', '/srv', '/sys', '/usr', '/var',
 ];
 
-// 纯只读命令（无需参数审查）
+// 纯只读白名单：无论参数如何都不会改动远端状态，直接放行。
+// 注意：白名单刻意保持保守，未列出的命令一律需授权（fail-safe）。
 const SIMPLE_READONLY = new Set([
   'ls', 'll', 'dir', 'pwd', 'cat', 'head', 'tail', 'less', 'more',
-  'grep', 'egrep', 'fgrep', 'rg', 'find', 'wc', 'sort', 'uniq', 'cut', 'tr', 'fold', 'column',
+  'grep', 'egrep', 'fgrep', 'rg', 'wc', 'cut', 'tr', 'fold', 'column',
   'diff', 'cmp', 'comm', 'rev', 'nl', 'tac', 'stat', 'file', 'readlink', 'realpath',
   'dirname', 'basename', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum',
-  'base64', 'xxd', 'strings', 'od', 'hexdump', 'tree', 'du', 'df',
+  'base64', 'strings', 'od', 'hexdump', 'du', 'df',
   'ps', 'pstree', 'top', 'htop', 'uptime', 'free', 'vmstat', 'iostat', 'mpstat',
   'uname', 'whoami', 'id', 'who', 'w', 'last', 'lastlog', 'groups', 'logname', 'users',
   'cal', 'lscpu', 'lsblk', 'lsusb', 'lspci', 'lsof', 'lsns', 'findmnt', 'blkid', 'lsmod',
   'pidof', 'pgrep', 'printenv', 'locale', 'which', 'type', 'whereis', 'getent', 'hostid',
   'test', 'true', 'false', 'echo', 'printf', 'seq', 'tput', 'clear', 'tty', 'sleep',
-  'ifconfig', 'ss', 'netstat', 'arp', 'dig', 'nslookup', 'host', 'ping', 'ping6',
-  'traceroute', 'tracepath', 'mtr', 'ethtool', 'iwconfig', 'nmcli', 'hostnamectl',
-  'timedatectl', 'swapon', 'ulimit', 'umask', 'nproc', 'arch', 'lsattr', 'getconf',
-  'dpkg', 'rpm', 'pip', 'pip3', 'conda', 'npm', 'yarn', 'pnpm', 'systemctl',
-  'service', 'journalctl', 'docker', 'podman', 'nerdctl', 'kubectl', 'git', 'sed',
-  'awk', 'gawk', 'mawk', 'curl', 'ip', 'route', 'date', 'hostname', 'crontab',
-  'iptables', 'nft', 'ufw', 'apt', 'apt-get', 'dnf', 'yum', 'zcat', 'zgrep', 'zgrep6',
-  'sqlite3',
+  'ss', 'netstat', 'dig', 'nslookup', 'host', 'ping', 'ping6',
+  'traceroute', 'tracepath', 'mtr', 'ulimit', 'umask', 'nproc', 'arch', 'lsattr', 'getconf',
+  'zcat', 'zgrep', 'zgrep6',
+]);
+
+// 审计型白名单：只读是默认行为，但某些参数会写文件/改配置，必须在 switch 中逐一审查。
+// 未在 switch 中覆盖到的命令一律按需授权处理，不允许落到默认放行。
+const AUDITED_READONLY = new Set([
+  'find', 'sed', 'awk', 'gawk', 'mawk',
+  'sort', 'uniq', 'tree', 'xxd',
+  'systemctl', 'service', 'journalctl',
+  'docker', 'podman', 'nerdctl', 'kubectl', 'git',
+  'curl', 'ip', 'route', 'ifconfig', 'arp', 'ethtool', 'iwconfig', 'nmcli',
+  'date', 'hostname', 'hostnamectl', 'timedatectl', 'crontab',
+  'iptables', 'nft', 'ufw', 'swapon',
+  'dpkg', 'dpkg-query', 'rpm', 'pip', 'pip3', 'conda', 'npm', 'yarn', 'pnpm',
+  'apt', 'apt-get', 'dnf', 'yum', 'sqlite3',
 ]);
 
 // 解释器 / 远程执行类：一律需要授权
@@ -206,9 +216,12 @@ function classifySegment(words) {
     return { level: 'confirm', reason: `${cmd} 属于改动/执行类命令` };
   }
 
-  if (!SIMPLE_READONLY.has(lowerCmd)) return { level: 'confirm', reason: `未列入只读白名单的命令：${cmd || '(空)'}` };
+  if (SIMPLE_READONLY.has(lowerCmd)) return { level: 'allow' };
+  if (!AUDITED_READONLY.has(lowerCmd)) {
+    return { level: 'confirm', reason: `未列入只读白名单的命令：${cmd || '(空)'}` };
+  }
 
-  // 白名单内仍需参数审查的命令
+  // 审计型白名单：只读是默认，但参数可能写文件/改配置，必须逐条审查；未覆盖即需授权
   switch (lowerCmd) {
     case 'find':
       if (args.some((a) => ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf'].includes(a))) {
@@ -375,8 +388,64 @@ function classifySegment(words) {
       // sqlite3 可以执行任意 SQL（写库/删表），一律需要授权
       return { level: 'confirm', reason: 'sqlite3 可执行写库/删表等 SQL' };
     }
-    default:
+    case 'sort': {
+      // sort -o / --output 会写文件
+      if (args.some((a) => a === '--output' || /^--output=/.test(a) || /^-[a-zA-Z]*o/.test(a))) {
+        return { level: 'confirm', reason: 'sort -o 会写入文件' };
+      }
       return { level: 'allow' };
+    }
+    case 'uniq': {
+      // uniq 的第二个位置参数是输出文件
+      const positional = args.filter((a) => !a.startsWith('-'));
+      if (positional.length >= 2) return { level: 'confirm', reason: 'uniq 第二个文件参数会被写入' };
+      return { level: 'allow' };
+    }
+    case 'tree': {
+      if (args.some((a) => a === '-o' || /^-[a-zA-Z]*o$/.test(a) || /^--output/.test(a))) {
+        return { level: 'confirm', reason: 'tree -o 会写入文件' };
+      }
+      return { level: 'allow' };
+    }
+    case 'xxd': {
+      // xxd -r 输入 输出：第二个位置参数是写入目标
+      const positional = args.filter((a) => !a.startsWith('-'));
+      if (positional.length >= 2) return { level: 'confirm', reason: 'xxd 带输出文件参数会写入文件' };
+      return { level: 'allow' };
+    }
+    case 'ifconfig': {
+      // ifconfig <网卡> <动作> 会修改网络配置；仅无参 / -a / 单网卡查询放行
+      const positional = args.filter((a) => !a.startsWith('-'));
+      if (positional.length >= 2) return { level: 'confirm', reason: 'ifconfig 带修改参数会改动网卡配置' };
+      return { level: 'allow' };
+    }
+    case 'arp': {
+      if (args.some((a) => ['-d', '-s', '-f', '--delete', '--set', '--file'].includes(a))) {
+        return { level: 'confirm', reason: 'arp 该参数会修改 ARP 表' };
+      }
+      return { level: 'allow' };
+    }
+    case 'ethtool': {
+      if (args.some((a) => /^-(s|K|G|A|C|N|L|p|r|E|f|W|w|U|X|s)$/.test(a) || /^--(change|set|flash|reset|identify|self-test|test)/.test(a))) {
+        return { level: 'confirm', reason: 'ethtool 该参数会修改网卡设置' };
+      }
+      return { level: 'allow' };
+    }
+    case 'iwconfig': {
+      const positional = args.filter((a) => !a.startsWith('-'));
+      if (positional.length >= 2) return { level: 'confirm', reason: 'iwconfig 带参数会修改无线配置' };
+      return { level: 'allow' };
+    }
+    case 'swapon': {
+      const harmless = new Set(['-s', '--summary', '--show', '-v', '--verbose', '-h', '--help', '--bytes', '--noheadings']);
+      if (args.length === 0 || args.every((a) => harmless.has(a))) return { level: 'allow' };
+      return { level: 'confirm', reason: 'swapon 带参数会启用交换分区' };
+    }
+    case 'dpkg-query': {
+      return { level: 'allow' };
+    }
+    default:
+      return { level: 'confirm', reason: `该命令参数未经只读审查：${cmd}` };
   }
 }
 
@@ -389,8 +458,19 @@ export function classifyCommand(command) {
   if (denied) return { level: 'deny', reasons: [denied] };
 
   const reasons = [];
+  // 多行、heredoc、命令替换、子 shell、控制结构：静态分级不可靠，一律降级为需授权
+  if (/[\r\n]/.test(text)) reasons.push('包含多行输入/换行');
+  if (/<<-?\s*\S|<<</.test(text)) reasons.push('包含 heredoc/herestring');
   if (/\$\(|`/.test(text)) reasons.push('包含命令替换/反引号');
-  if (/<<-?\s*\w/.test(text)) reasons.push('包含 heredoc');
+  if (/<\(|>\(/.test(text)) reasons.push('包含进程替换');
+  if (/(^|[;&|\n]\s*)(if|then|elif|else|fi|for|while|until|do|done|case|esac|select|function|eval|source)\b/.test(text)) {
+    reasons.push('包含 shell 控制结构或内部命令');
+  }
+  if (/\b\w+\s*\(\s*\)\s*\{/.test(text)) reasons.push('包含 shell 函数定义');
+  // 引号未闭合视为可疑的多行/交互输入
+  if ((text.match(/(^|[^\\])'/g) || []).length % 2 === 1 || (text.match(/(^|[^\\])"/g) || []).length % 2 === 1) {
+    reasons.push('引号未闭合');
+  }
 
   // 去掉无害重定向后再分词
   const cleaned = text

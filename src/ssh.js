@@ -67,26 +67,37 @@ export function connect(session, config) {
   });
 }
 
-export function exec(client, command, config) {
+export function exec(client, command, config = {}) {
+  const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 30000;
+  const max = Number(config.maxOutputBytes) > 0 ? Number(config.maxOutputBytes) : 262144;
   return new Promise((resolve, reject) => {
     client.exec(command, (err, stream) => {
       if (err) return reject(err);
-      const max = config.maxOutputBytes || 262144;
       let stdout = '';
       let stderr = '';
       let truncated = false;
       let settled = false;
       const timer = setTimeout(() => {
-        stream.close();
-        finish(new Error(`SSH 命令执行超时（${config.timeoutMs} 毫秒）`));
-      }, config.timeoutMs);
+        const timeoutErr = new Error(`SSH 命令执行超时（${timeoutMs} 毫秒），已中断。`);
+        timeoutErr.code = 'EXEC_TIMEOUT';
+        timeoutErr.hint = '可传 timeoutMs 调大超时（上限 600000 毫秒）；长任务建议后台执行，交互式命令（top/vim/less 等）不适用于本工具。';
+        finish(timeoutErr);
+        // 先尝试让远端进程收到 KILL，再关闭通道；部分实现不支持 signal，失败可忽略
+        try { stream.signal('KILL'); } catch { /* 忽略 */ }
+        try { stream.close(); } catch { /* 忽略 */ }
+      }, timeoutMs);
 
+      // 按字节上限截断，并避免把多字节字符截成乱码
       const append = (current, data) => {
-        const chunk = data.toString('utf8');
-        const remain = max - current.length;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+        const remain = max - Buffer.byteLength(current, 'utf8');
         if (remain <= 0) { truncated = true; return current; }
-        if (chunk.length > remain) truncated = true;
-        return current + chunk.slice(0, remain);
+        if (buf.length > remain) {
+          truncated = true;
+          const cut = buf.subarray(0, remain).toString('utf8').replace(/\uFFFD+$/, '');
+          return current + cut;
+        }
+        return current + buf.toString('utf8');
       };
       stream.on('data', (data) => { stdout = append(stdout, data); });
       stream.stderr.on('data', (data) => { stderr = append(stderr, data); });
@@ -98,7 +109,7 @@ export function exec(client, command, config) {
         settled = true;
         clearTimeout(timer);
         if (error) return reject(error);
-        resolve({ stdout, stderr, truncated, ...extra });
+        resolve({ stdout, stderr, truncated, maxOutputBytes: max, timeoutMs, ...extra });
       }
     });
   });

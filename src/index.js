@@ -7,6 +7,7 @@ import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { findSession, loadSessions, maskText, publicSession } from './sessions.js';
 import { connect, download, exec, upload } from './ssh.js';
 import { classifyCommand } from './safety.js';
+import { appendAudit, tailAudit, sanitizeAuditText } from './audit.js';
 import {
   loadMasterPassword,
   loadDecryptedPasswords,
@@ -109,7 +110,7 @@ async function authorizeAction({ action, detail, userApproved }) {
       const approved = res.action === 'accept' && res.content?.authorize === true;
       if (approved) {
         process.stderr.write(`用户已通过弹窗授权：${action}\n`);
-        return { approved: true };
+        return { approved: true, source: 'elicit弹窗' };
       }
       return {
         approved: false,
@@ -119,7 +120,7 @@ async function authorizeAction({ action, detail, userApproved }) {
   }
   if (userApproved === true) {
     process.stderr.write(`用户已在对话中授权：${action}\n`);
-    return { approved: true };
+    return { approved: true, source: 'userApproved' };
   }
   return {
     approved: false,
@@ -173,23 +174,49 @@ server.registerTool('ssh_test', {
   return ok({ 成功: true, 延迟毫秒: Date.now() - started, 协议: session.protocol });
 }));
 
+const clampNumber = (value, min, max, fallback) => {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+};
+const auditSession = (session) => ({
+  id: session.id,
+  名称: session.name,
+  主机: maskText(session.host),
+  端口: session.port,
+});
+
 server.registerTool('ssh_exec', {
   title: '执行远程命令',
-  description: '在 MobaXterm 会话上通过 SSH 执行命令。安全分级：只读查询命令直接执行；改动类命令需要用户授权；危险命令（如 rm -rf /、mkfs、关机、curl|sh）永久拒绝。输出默认遮蔽，除非 reveal=true。',
+  description: '在 MobaXterm 会话上通过 SSH 执行命令。安全分级（白名单制）：只读查询白名单命令直接执行；其余命令（含未知命令、多行/heredoc、命令替换）一律需要用户授权；危险命令（如 rm -rf /、mkfs、关机、curl|sh）永久拒绝。默认 30 秒超时、输出上限 256KB，可用 timeoutMs / maxBytes 调整。所有决策与执行记录写入本地审计日志。输出默认遮蔽，除非 reveal=true。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    command: z.string().describe('要在远程主机执行的命令'),
+    command: z.string().describe('要在远程主机执行的命令（单行；交互式命令不适用）'),
+    timeoutMs: z.number().int().optional().describe('本次命令超时毫秒数（1000-600000，默认取服务端配置）'),
+    maxBytes: z.number().int().optional().describe('stdout 与 stderr 各自最大字节数（1024-10485760，默认 262144）'),
     reveal: z.boolean().optional(),
     userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该命令时传 true（仅用于客户端不支持弹窗授权的兜底）'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
   if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
+  const timeoutMs = clampNumber(args.timeoutMs, 1000, 600000, config.timeoutMs);
+  const maxOutputBytes = clampNumber(args.maxBytes, 1024, 10 * 1024 * 1024, config.maxOutputBytes);
 
   const verdict = classifyCommand(args.command);
+  const auditBase = {
+    工具: 'ssh_exec',
+    会话: auditSession(session),
+    命令: sanitizeAuditText(args.command, maskText),
+    分级: verdict.level,
+    原因: verdict.reasons,
+  };
+
   if (verdict.level === 'deny') {
+    appendAudit({ ...auditBase, 决策: '拒绝', 授权来源: '策略' });
     throw new Error(`已拒绝执行危险命令（${verdict.reasons.join('；')}），此类命令永不允许执行。`);
   }
+  let approvalSource = '只读白名单';
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
       action: `请求在会话「${session.name}」上执行需授权的命令`,
@@ -197,6 +224,7 @@ server.registerTool('ssh_exec', {
       userApproved: args.userApproved === true,
     });
     if (!auth.approved) {
+      appendAudit({ ...auditBase, 决策: '未授权-未执行', 授权来源: '无' });
       return ok({
         已执行: false,
         需要授权: true,
@@ -205,20 +233,41 @@ server.registerTool('ssh_exec', {
         说明: auth.message,
       });
     }
+    approvalSource = auth.source || '用户授权';
   }
 
-  const client = await connect(session, config);
+  const started = Date.now();
+  let client;
   try {
-    const result = await exec(client, args.command, config);
+    client = await connect(session, config);
+    const result = await exec(client, args.command, { ...config, timeoutMs, maxOutputBytes });
     const reveal = Boolean(args.reveal && config.reveal);
-    return ok({
+    const out = {
       ...result,
       stdout: reveal ? result.stdout : maskText(result.stdout),
       stderr: reveal ? result.stderr : maskText(result.stderr),
       reveal,
+    };
+    appendAudit({
+      ...auditBase,
+      决策: '已执行',
+      授权来源: approvalSource,
+      退出码: result.exitCode,
+      耗时毫秒: Date.now() - started,
+      输出已截断: Boolean(result.truncated),
     });
+    return ok({ ...out, 超时毫秒: timeoutMs, 输出上限字节: maxOutputBytes });
+  } catch (err) {
+    appendAudit({
+      ...auditBase,
+      决策: '执行失败',
+      授权来源: approvalSource,
+      错误: err.message,
+      耗时毫秒: Date.now() - started,
+    });
+    throw err;
   } finally {
-    client.end();
+    if (client) client.end();
   }
 }));
 
@@ -233,19 +282,35 @@ server.registerTool('ssh_upload', {
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
+  const auditBase = {
+    工具: 'ssh_upload',
+    会话: auditSession(session),
+    本地路径: sanitizeAuditText(args.localPath, maskText),
+    远程路径: sanitizeAuditText(args.remotePath, maskText),
+    分级: 'confirm',
+    原因: ['上传文件属于写操作'],
+  };
   const auth = await authorizeAction({
     action: `请求向会话「${session.name}」上传文件`,
     detail: `本地：${args.localPath}\n远程：${args.remotePath}`,
     userApproved: args.userApproved === true,
   });
   if (!auth.approved) {
+    appendAudit({ ...auditBase, 决策: '未授权-未执行', 授权来源: '无' });
     return ok({ 已执行: false, 需要授权: true, 说明: auth.message });
   }
-  const client = await connect(session, config);
+  const started = Date.now();
+  let client;
   try {
-    return ok(await upload(client, session, args.localPath, args.remotePath, config));
+    client = await connect(session, config);
+    const result = await upload(client, session, args.localPath, args.remotePath, config);
+    appendAudit({ ...auditBase, 决策: '已执行', 授权来源: auth.source || '用户授权', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
+    return ok(result);
+  } catch (err) {
+    appendAudit({ ...auditBase, 决策: '执行失败', 授权来源: auth.source || '用户授权', 错误: err.message, 耗时毫秒: Date.now() - started });
+    throw err;
   } finally {
-    client.end();
+    if (client) client.end();
   }
 }));
 
@@ -259,13 +324,35 @@ server.registerTool('ssh_download', {
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
-  const client = await connect(session, config);
+  const auditBase = {
+    工具: 'ssh_download',
+    会话: auditSession(session),
+    远程路径: sanitizeAuditText(args.remotePath, maskText),
+    本地路径: sanitizeAuditText(args.localPath, maskText),
+  };
+  const started = Date.now();
+  let client;
   try {
-    return ok(await download(client, session, args.remotePath, args.localPath, config));
+    client = await connect(session, config);
+    const result = await download(client, session, args.remotePath, args.localPath, config);
+    appendAudit({ ...auditBase, 决策: '已执行', 授权来源: '下载到允许目录（只读远端）', 字节数: result.bytes, 耗时毫秒: Date.now() - started });
+    return ok(result);
+  } catch (err) {
+    appendAudit({ ...auditBase, 决策: '执行失败', 错误: err.message, 耗时毫秒: Date.now() - started });
+    throw err;
   } finally {
-    client.end();
+    if (client) client.end();
   }
 }));
+
+server.registerTool('audit_tail', {
+  title: '查看审计日志',
+  description: '查看本地审计日志（默认 ~/.mobaxterm-mcp/audit.log）的最近记录：每次远程执行、授权、拒绝都会记录（命令已脱敏、不含任何密码）。可按决策结果过滤。',
+  inputSchema: z.object({
+    limit: z.number().int().optional().describe('返回最近多少条，默认 20，上限 500'),
+    decision: z.string().optional().describe('按决策过滤，例如：已执行 / 未授权-未执行 / 拒绝 / 执行失败'),
+  }),
+}, wrap((args) => ok(tailAudit({ limit: args.limit, decision: args.decision }))));
 
 server.registerTool('credential_status', {
   title: '检查凭证状态',
@@ -333,6 +420,7 @@ server.registerTool('setup_master_password', {
   masterPassword = pwd;
   decodedPasswords = loadDecryptedPasswords(iniPath, masterPassword, decodeIni);
   config.sessionPasswords.size = decodedPasswords.size;
+  appendAudit({ 工具: 'setup_master_password', 决策: '已执行', 说明: '主密码本地校验通过并加密保存（不记录密码内容）' });
   return ok({
     成功: true,
     可解密会话密码数: decodedPasswords.size,

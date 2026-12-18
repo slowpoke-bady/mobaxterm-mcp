@@ -58,7 +58,7 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 | **Approval flow** | Uses MCP elicitation popup when supported; otherwise returns "approval required" without executing, and only runs with `userApproved=true` after explicit user consent in chat |
 | **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
 | **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
-| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 47 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI across 3 OS × Node 18/20/22 |
+| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 47 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI across 3 OS × Node 18/20/22; pushing a tag auto-builds standalone executables for Windows / macOS (Intel + ARM) / Linux and publishes them to Releases |
 
 ---
 
@@ -118,6 +118,21 @@ npm install -g mobaxterm-mcp
 ```
 
 Then use `mobaxterm-mcp` as the launch command, or `npx -y mobaxterm-mcp` without installing.
+
+### Option C: Prebuilt standalone executables (Releases, no Node.js required)
+
+Download the archive for your OS from [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases):
+
+| OS | Download | Extracted binary |
+|---|---|---|
+| Windows x64 | `mobaxterm-mcp-windows-x64.zip` | `mobaxterm-mcp-windows-x64.exe` |
+| macOS Intel | `mobaxterm-mcp-macos-x64.tar.gz` | `mobaxterm-mcp-macos-x64` |
+| macOS Apple Silicon | `mobaxterm-mcp-macos-arm64.tar.gz` | `mobaxterm-mcp-macos-arm64` |
+| Linux x64 | `mobaxterm-mcp-linux-x64.tar.gz` | `mobaxterm-mcp-linux-x64` |
+
+In your client config, set `command` to the absolute path of that binary and leave `args` empty (you can still pass `--ini <path>` when needed).
+
+> First-run notes: on Windows SmartScreen may appear — choose "More info" → "Run anyway"; on macOS / Linux run `chmod +x <file>`, and on macOS if Gatekeeper blocks it run `xattr -d com.apple.quarantine <file>`. Verify integrity with `SHA256SUMS.txt`. Or build locally with `npm run build:sea` (output in `dist/`).
 
 ---
 

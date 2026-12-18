@@ -10,7 +10,14 @@
   "bugs": {
     "url": "https://github.com/slowpoke-bady/mobaxterm-mcp/issues"
   },
-  "keywords": ["mcp", "mobaxterm", "ssh", "sftp", "port-forwarding", "model-context-protocol"],
+  "keywords": [
+    "mcp",
+    "mobaxterm",
+    "ssh",
+    "sftp",
+    "port-forwarding",
+    "model-context-protocol"
+  ],
   "type": "module",
   "bin": {
     "mobaxterm-mcp": "src/index.js"
@@ -30,6 +37,7 @@
     "backup:export": "node backup-credential.mjs export",
     "backup:import": "node backup-credential.mjs import",
     "lint": "node scripts/lint.mjs",
+    "build:sea": "node scripts/build-sea.mjs",
     "test": "node --test test/*.test.js"
   },
   "engines": {
@@ -41,5 +49,9 @@
     "iconv-lite": "^0.6.3",
     "ssh2": "^1.11.0",
     "zod": "^3.22.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6"
   }
 }

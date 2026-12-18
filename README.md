@@ -58,7 +58,7 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | **授权机制** | 优先走 MCP 弹窗授权（elicitation）；客户端不支持弹窗时返回「需要授权」且不执行，用户对话中明确同意后才可 `userApproved=true` 执行 |
 | **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
-| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；47 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 3 系统 × Node 18/20/22 |
+| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；47 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 3 系统 × Node 18/20/22；打 tag 自动构建 Windows / macOS（Intel+ARM）/ Linux 单文件可执行包并发布到 Releases |
 
 ---
 
@@ -122,6 +122,22 @@ npm install -g mobaxterm-mcp
 ```
 
 装完后服务的启动命令是 `mobaxterm-mcp`（下文配置里用它替代 `node <路径>/src/index.js`）。也可在客户端配置里用 `npx -y mobaxterm-mcp` 免安装运行。
+
+### 方式 C：下载免安装可执行包（Releases，无需 Node.js）
+
+到 [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases) 下载对应系统的压缩包，解压即用：
+
+| 系统 | 下载文件 | 解压后 |
+|---|---|---|
+| Windows x64 | `mobaxterm-mcp-windows-x64.zip` | `mobaxterm-mcp-windows-x64.exe` |
+| macOS Intel | `mobaxterm-mcp-macos-x64.tar.gz` | `mobaxterm-mcp-macos-x64` |
+| macOS Apple Silicon | `mobaxterm-mcp-macos-arm64.tar.gz` | `mobaxterm-mcp-macos-arm64` |
+| Linux x64 | `mobaxterm-mcp-linux-x64.tar.gz` | `mobaxterm-mcp-linux-x64` |
+
+客户端配置里把 `command` 指向该可执行文件的绝对路径，`args` 留空即可（需要自定义 ini 时仍可传 `--ini <路径>`）。
+
+> 首次运行提示：Windows 可能弹出 SmartScreen，点「更多信息 → 仍要运行」；macOS / Linux 执行 `chmod +x <文件>`，macOS 若提示已损坏执行 `xattr -d com.apple.quarantine <文件>`。
+> 校验完整性：对比 `SHA256SUMS.txt` 中的哈希。也可自行构建：`npm run build:sea`（产物在 `dist/`）。
 
 ---
 

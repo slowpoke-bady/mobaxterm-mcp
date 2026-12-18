@@ -736,4 +736,8 @@ const shutdown = () => {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-await server.connect(new StdioServerTransport());
+// 不写成顶层 await：SEA 单文件打包为 CommonJS 时不支持顶层 await
+server.connect(new StdioServerTransport()).catch((err) => {
+  process.stderr.write(`连接 MCP 传输失败：${err.message}\n`);
+  process.exit(1);
+});

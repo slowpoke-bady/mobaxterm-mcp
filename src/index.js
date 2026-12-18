@@ -11,6 +11,7 @@ import { classifyCommand } from './safety.js';
 import { appendAudit, tailAudit, sanitizeAuditText } from './audit.js';
 import { createPool } from './pool.js';
 import { createForwardManager } from './forward.js';
+import { showNativeConfirm } from './popup.js';
 import {
   loadMasterPassword,
   loadDecryptedPasswords,
@@ -77,15 +78,15 @@ const poolSweeper = setInterval(() => pool.sweep(), 60 * 1000);
 if (poolSweeper.unref) poolSweeper.unref();
 const forwarder = createForwardManager({ connectFn: connect });
 
-// 成功响应统一序列化；失败响应输出中文错误与引导，且不含任何敏感值
-const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
+// 成功响应统一序列化（紧凑 JSON，省 token）；失败响应输出中文错误与引导，且不含任何敏感值
+const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
 const fail = (error) => {
   const payload = error?.candidates
     ? { 错误: error.message, 候选: error.candidates }
     : { 错误: `错误：${error.message}` };
   if (error?.code) payload.代码 = error.code;
   if (error?.hint) payload.提示 = error.hint;
-  return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+  return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }] };
 };
 const wrap = (fn) => async (args) => {
   try { return await fn(args); } catch (err) { return fail(err); }
@@ -96,18 +97,47 @@ const resolve = (args) => {
   return session;
 };
 
+// 本机系统弹窗（原生确认框）：客户端不弹窗时的本机兜底，用户点「是/允许」才执行。
+// 返回 null 表示本机无法弹窗（无桌面环境 / 程序缺失 / 被环境变量关闭），调用方继续走对话授权。
+async function askNativeDialog({ action, detail }) {
+  const timeoutMs = Number(process.env.MOBAXTERM_DIALOG_TIMEOUT_MS) || 60000;
+  const r = await showNativeConfirm({
+    title: 'mobaxterm-mcp 授权确认',
+    timeoutMs,
+    message: `${action}\n\n${detail}\n\n是否允许执行？\n点「是 / 允许」执行；点「否 / 拒绝」不执行。`,
+  });
+  process.stderr.write(`本机弹窗结果：${r.result}${r.reason ? `（${r.reason}）` : ''}\n`);
+  if (r.result === 'approve') {
+    process.stderr.write(`用户已通过本机弹窗授权：${action}\n`);
+    return { approved: true, source: '本地弹窗' };
+  }
+  if (r.result === 'deny') return { approved: false, message: '用户在本机弹窗中拒绝，操作未执行。' };
+  if (r.result === 'timeout') {
+    return { approved: false, message: `本机弹窗 ${Math.round(timeoutMs / 1000)} 秒内未选择，视为未授权。请用户确认后带 userApproved=true 重试。` };
+  }
+  return null;
+}
+
 // 需授权操作的确认流程：
-// 1) 客户端支持 MCP elicitation 时，弹窗让用户勾选授权（推荐）；
-// 2) 不支持时返回“需要授权”，只有用户明确同意后调用方带 userApproved=true 才能执行；
-// 3) 用户拒绝/取消时直接不执行。
+// 1) 调用方已带 userApproved=true（用户已在对话中明确同意）→ 直接执行；
+// 2) 客户端支持 MCP elicitation 且未禁用（MOBAXTERM_ELICIT != off）时，先走 MCP 授权弹窗；
+// 3) 客户端不支持 elicitation，或声明支持却立即返回 cancel（无弹窗界面的客户端）→ 本机系统弹窗兜底；
+// 4) 以上都不可用 → 返回“需要授权”，引导用户在对话中确认后带 userApproved=true 重试。
 async function authorizeAction({ action, detail, userApproved }) {
+  if (userApproved === true) {
+    process.stderr.write(`用户已在对话中授权：${action}\n`);
+    return { approved: true, source: 'userApproved' };
+  }
+  const elicitDisabled = /^(0|off|false|no)$/i.test(String(process.env.MOBAXTERM_ELICIT || '').trim());
   let caps;
   try { caps = server.server.getClientCapabilities?.(); } catch { caps = undefined; }
-  if (caps?.elicitation && typeof server.server.elicitInput === 'function') {
+  if (!elicitDisabled && caps?.elicitation && typeof server.server.elicitInput === 'function') {
     let res = null;
+    let elapsed = 0;
     try {
       // 直接发原始 elicitation/create 请求（而不是 elicitInput）：部分客户端会把
       // boolean 勾选回传成 "Yes"/"No" 字符串，SDK 内置的 schema 校验会把它判为非法并丢弃结果。
+      const startedAt = Date.now();
       res = await server.server.request(
         {
           method: 'elicitation/create',
@@ -130,8 +160,9 @@ async function authorizeAction({ action, detail, userApproved }) {
         },
         ElicitResultSchema,
       );
+      elapsed = Date.now() - startedAt;
     } catch (err) {
-      process.stderr.write(`弹窗授权请求失败，改用对话授权兜底：${err.message}\n`);
+      process.stderr.write(`弹窗授权请求失败，改走本机弹窗/对话授权兜底：${err.message}\n`);
       res = null; // 声明支持但实际调用失败 → 走兜底流程
     }
     if (res) {
@@ -139,52 +170,68 @@ async function authorizeAction({ action, detail, userApproved }) {
       const raw = res.content?.authorize;
       const affirmative = raw === true || raw === 1
         || (typeof raw === 'string' && ['true', 'yes', 'y', '1', '是'].includes(raw.trim().toLowerCase()));
-      process.stderr.write(`弹窗授权结果：action=${res.action}, authorize=${JSON.stringify(raw)}\n`);
+      process.stderr.write(`弹窗授权结果：action=${res.action}, authorize=${JSON.stringify(raw)}, 耗时=${elapsed}ms\n`);
       const approved = res.action === 'accept' && affirmative;
       if (approved) {
         process.stderr.write(`用户已通过弹窗授权：${action}\n`);
         return { approved: true, source: 'elicit弹窗' };
       }
+      // 立即返回 cancel（<800ms）说明该客户端没有弹窗界面，只是自动回了个取消 → 改走本机系统弹窗
+      if (res.action === 'cancel' && elapsed < 800) {
+        const native = await askNativeDialog({ action, detail });
+        if (native) return native;
+      }
+      const hint = '请用户明确同意后带 userApproved=true 重试。';
       return {
         approved: false,
-        message: res.action === 'cancel' ? '用户取消了授权，操作未执行。' : '用户未授权该操作，未执行。',
+        message: res.action === 'cancel' ? `未获得授权，未执行。${hint}` : `用户未授权，未执行。${hint}`,
       };
     }
   }
-  if (userApproved === true) {
-    process.stderr.write(`用户已在对话中授权：${action}\n`);
-    return { approved: true, source: 'userApproved' };
-  }
+  const native = await askNativeDialog({ action, detail });
+  if (native) return native;
   return {
     approved: false,
-    message: '该操作不是只读查询，需要用户授权后才可执行。当前客户端不支持弹窗授权：请把操作内容与原因展示给用户，得到用户明确同意后，再带 userApproved=true 重新调用；未获同意前不要执行。',
+    message: '非只读操作，需用户授权。请说明操作与原因，用户同意后带 userApproved=true 重试。',
   };
 }
 
 server.registerTool('list_sessions', {
   title: '列出 MobaXterm 会话',
-  description: '列出 MobaXterm.ini 中的会话，支持多条件筛选（全部为不区分大小写的子串匹配，端口为精确匹配）。主机与用户名默认遮蔽，仅当 reveal=true 且服务端允许时才显示明文。示例：{"group":"虚拟机"}、{"host":"192.168.2","port":22}、{"query":"mysql"}。',
+  description: '列出 MobaXterm 会话，支持多条件筛选（子串匹配，端口精确）。主机与用户名默认遮蔽，仅 reveal=true 且服务端允许时明文。默认紧凑文本每行一条（id | 组/名 | 协议:端口），format=json 返回结构化。',
   inputSchema: z.object({
-    group: z.string().optional().describe('按分组筛选（子串匹配，不区分大小写）'),
-    protocol: z.string().optional().describe('按协议筛选，例如 ssh'),
-    query: z.string().optional().describe('按会话名称搜索'),
-    host: z.string().optional().describe('按主机地址/IP 子串筛选（仅用于匹配，输出仍按 reveal 规则遮蔽）'),
-    username: z.string().optional().describe('按登录用户名子串筛选（仅用于匹配，输出仍遮蔽）'),
-    port: z.number().int().optional().describe('按端口精确筛选，例如 22 / 3389'),
-    reveal: z.boolean().optional().describe('仅在服务端允许时显示未遮蔽的主机/用户名'),
+    group: z.string().optional().describe('分组子串（不区分大小写）'),
+    protocol: z.string().optional().describe('协议，如 ssh'),
+    query: z.string().optional().describe('名称子串'),
+    host: z.string().optional().describe('主机子串（仅筛选，输出仍遮蔽）'),
+    username: z.string().optional().describe('用户名子串（仅筛选，输出遮蔽）'),
+    port: z.number().int().optional().describe('端口精确匹配'),
+    reveal: z.boolean().optional().describe('服务端允许时显示明文主机/用户名'),
+    format: z.enum(['text', 'json']).optional().describe('输出格式：text（默认，紧凑省 token）或 json'),
   }),
 }, wrap((args) => {
   const reveal = Boolean(args.reveal && config.reveal);
   const filtered = filterSessions(sessions, args);
-  return ok({ 数量: filtered.length, 已显示明文: reveal, 会话: filtered.map((s) => publicSession(s, reveal)) });
+  if (args.format === 'json') {
+    return ok({ 数量: filtered.length, 已显示明文: reveal, 会话: filtered.map((s) => publicSession(s, reveal)) });
+  }
+  const items = filtered.map((s) => {
+    const p = publicSession(s, reveal);
+    const group = p.group === '/' ? '' : `${p.group}/`;
+    const head = `${p.id} | ${group}${p.name} | ${p.protocol}:${p.port}`;
+    if (reveal) return `${head} | ${p.username || '-'}@${p.host || '-'}`;
+    return `${head} | 用户名:${p.username ? '有' : '无'}`;
+  });
+  const text = [`数量: ${filtered.length} | 已显示明文: ${reveal}`, ...(items.length ? items : ['（无匹配会话）'])].join('\n');
+  return { content: [{ type: 'text', text }] };
 }));
 
 server.registerTool('get_session', {
   title: '获取会话详情',
-  description: '按 id、名称或「分组/名称」获取单个会话。敏感字段默认遮蔽。',
+  description: '按 id、名称或「组/名」获取单个会话，敏感字段默认遮蔽。',
   inputSchema: z.object({
-    session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    reveal: z.boolean().optional(),
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    reveal: z.boolean().optional().describe('服务端允许时显示明文'),
   }),
 }, wrap((args) => {
   const session = resolve(args);
@@ -194,8 +241,8 @@ server.registerTool('get_session', {
 
 server.registerTool('ssh_test', {
   title: '测试 SSH 连接',
-  description: '连接指定会话并立即断开，仅返回连通性与延迟，不返回任何敏感信息。',
-  inputSchema: z.object({ session: z.string().describe('会话 id、名称，或「分组/名称」') }),
+  description: '测试 SSH 连接并立即断开，仅返回延迟。',
+  inputSchema: z.object({ session: z.string().describe('会话 id、名称或「组/名」') }),
 }, wrap(async (args) => {
   const session = resolve(args);
   const started = Date.now();
@@ -232,14 +279,14 @@ async function mapLimit(items, limit, worker) {
 
 server.registerTool('ssh_exec', {
   title: '执行远程命令',
-  description: '在 MobaXterm 会话上通过 SSH 执行命令。安全分级（白名单制）：只读查询白名单命令直接执行；其余命令（含未知命令、多行/heredoc、命令替换）一律需要用户授权；危险命令（如 rm -rf /、mkfs、关机、curl|sh）永久拒绝。默认 30 秒超时、输出上限 256KB，可用 timeoutMs / maxBytes 调整。所有决策与执行记录写入本地审计日志。输出默认遮蔽，除非 reveal=true。',
+  description: '经 SSH 在会话上执行命令。只读白名单命令直接执行；其余命令（含未知/多行/命令替换）需用户授权；危险命令永久拒绝。默认 30 秒超时、输出上限 32KB（timeoutMs/maxBytes 可调）。输出默认遮蔽，reveal=true 显示明文。执行记录写入本地审计日志。',
   inputSchema: z.object({
-    session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    command: z.string().describe('要在远程主机执行的命令（单行；交互式命令不适用）'),
-    timeoutMs: z.number().int().optional().describe('本次命令超时毫秒数（1000-600000，默认取服务端配置）'),
-    maxBytes: z.number().int().optional().describe('stdout 与 stderr 各自最大字节数（1024-10485760，默认 262144）'),
-    reveal: z.boolean().optional(),
-    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该命令时传 true（仅用于客户端不支持弹窗授权的兜底）'),
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    command: z.string().describe('单行命令（交互式命令不适用）'),
+    timeoutMs: z.number().int().optional().describe('超时毫秒（1000-600000，默认 30000）'),
+    maxBytes: z.number().int().optional().describe('stdout/stderr 各自上限字节（1024-10485760，默认 32768）'),
+    reveal: z.boolean().optional().describe('显示未遮蔽输出'),
+    userApproved: z.boolean().optional().describe('仅用户已明确同意时传 true；未同意不要传'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
@@ -300,7 +347,9 @@ server.registerTool('ssh_exec', {
       耗时毫秒: Date.now() - started,
       输出已截断: Boolean(result.truncated),
     });
-    return ok({ ...out, 超时毫秒: timeoutMs, 输出上限字节: maxOutputBytes });
+    return ok(result.truncated
+      ? { ...out, 提示: '输出已截断，可传更大的 maxBytes（最大 10485760）' }
+      : out);
   } catch (err) {
     if (client) pool.invalidate(session.id);
     appendAudit({
@@ -316,13 +365,13 @@ server.registerTool('ssh_exec', {
 
 server.registerTool('ssh_upload', {
   title: '通过 SFTP 上传文件',
-  description: '把本地文件或目录上传到远程会话（目录会递归创建远端目录并逐个上传文件）。属于写操作，需要用户授权。本地路径必须在允许的目录范围内（默认当前工作目录，可用 MOBAXTERM_LOCAL_ROOTS 配置）。',
+  description: '上传本地文件或目录到远程（目录递归，写操作需授权）。本地路径须在允许目录内（MOBAXTERM_LOCAL_ROOTS，默认当前工作目录）。',
   inputSchema: z.object({
-    session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    localPath: z.string().describe('本地文件路径（须在允许目录内）'),
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    localPath: z.string().describe('本地路径（须在允许目录内）'),
     remotePath: z.string().describe('远程目标路径'),
-    resume: z.boolean().optional().describe('是否断点续传，默认 true：远端已有同名部分文件时从末尾追加，已完整则跳过'),
-    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该上传时传 true（仅用于客户端不支持弹窗授权的兜底）'),
+    resume: z.boolean().optional().describe('断点续传，默认 true'),
+    userApproved: z.boolean().optional().describe('仅用户已明确同意时传 true；未同意不要传'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
@@ -359,12 +408,12 @@ server.registerTool('ssh_upload', {
 
 server.registerTool('ssh_download', {
   title: '通过 SFTP 下载文件',
-  description: '把远程文件或目录下载到允许目录内的本地路径（目录会递归下载）。',
+  description: '下载远程文件或目录到允许目录内的本地路径（目录递归，只读远端）。',
   inputSchema: z.object({
-    session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    remotePath: z.string().describe('远程文件路径'),
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    remotePath: z.string().describe('远程路径'),
     localPath: z.string().describe('本地保存路径（须在允许目录内）'),
-    resume: z.boolean().optional().describe('是否断点续传，默认 true：本地已有同名部分文件时从断点追加，已完整则跳过'),
+    resume: z.boolean().optional().describe('断点续传，默认 true'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
@@ -390,11 +439,11 @@ server.registerTool('ssh_download', {
 
 server.registerTool('ssh_list', {
   title: '列出远程目录',
-  description: '通过 SFTP 列出远程目录内容（只读，无需授权）。只返回名称/类型/大小/修改时间，不读取文件内容。示例：{"session":"虚拟机/root","path":"/var/log","limit":100}。',
+  description: '列出远程目录（只读，无需授权）。仅返回名称/类型/大小/修改时间，不读文件内容。',
   inputSchema: z.object({
-    session: z.string().describe('会话 id、名称，或「分组/名称」'),
-    path: z.string().optional().describe('远程目录路径，默认 "."（当前用户家目录）'),
-    limit: z.number().int().optional().describe('最多返回条目数（默认 500，最大 5000）'),
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    path: z.string().optional().describe('远程目录，默认 "."（家目录）'),
+    limit: z.number().int().optional().describe('最多返回条数（默认 200，最大 5000）'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
@@ -402,7 +451,9 @@ server.registerTool('ssh_list', {
   let client;
   try {
     client = await pool.get(session, config);
-    return ok(await listRemote(client, args.path || '.', args.limit || 500));
+    const r = await listRemote(client, args.path || '.', args.limit);
+    if (r.已截断) r.提示 = `仅返回前 ${r.条目.length} 条，可传更大的 limit（最大 5000）`;
+    return ok(r);
   } catch (err) {
     if (client) pool.invalidate(session.id);
     throw err;
@@ -411,15 +462,15 @@ server.registerTool('ssh_list', {
 
 server.registerTool('ssh_batch_exec', {
   title: '批量执行远程命令',
-  description: '在多台会话上并发执行同一条命令并逐台汇总结果（巡检场景）。安全分级与 ssh_exec 完全一致：只读白名单命令直接执行；其余命令需一次授权（覆盖全部目标）；危险命令直接拒绝。sessions 省略时默认对全部 SSH 会话执行。示例：{"sessions":["虚拟机/root","虚拟机/yjs"],"command":"uptime && df -h /"}。',
+  description: '在多台会话并发执行同一命令并汇总。分级同 ssh_exec：只读白名单直接执行；其余一次授权覆盖全部目标；危险命令拒绝。sessions 省略则对全部 SSH 会话执行。',
   inputSchema: z.object({
-    sessions: z.array(z.string()).optional().describe('目标会话列表（id / 名称 /「分组/名称」）；省略则对全部 SSH 会话执行'),
-    command: z.string().describe('要执行的命令（单行，所有目标相同）'),
+    sessions: z.array(z.string()).optional().describe('目标会话列表（id/名称/「组/名」）；省略=全部 SSH 会话'),
+    command: z.string().describe('单行命令（所有目标相同）'),
     concurrency: z.number().int().optional().describe('并发数（1-16，默认 4）'),
-    timeoutMs: z.number().int().optional().describe('单台超时毫秒数（1000-600000）'),
-    maxBytes: z.number().int().optional().describe('单台 stdout/stderr 各自最大字节数（1024-10485760）'),
-    reveal: z.boolean().optional(),
-    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权该批量命令时传 true'),
+    timeoutMs: z.number().int().optional().describe('单台超时毫秒（1000-600000，默认 30000）'),
+    maxBytes: z.number().int().optional().describe('单台 stdout/stderr 各自上限字节（1024-10485760，默认 32768）'),
+    reveal: z.boolean().optional().describe('显示未遮蔽输出'),
+    userApproved: z.boolean().optional().describe('仅用户已明确同意时传 true；未同意不要传'),
   }),
 }, wrap(async (args) => {
   const targets = args.sessions && args.sessions.length
@@ -507,20 +558,20 @@ server.registerTool('ssh_batch_exec', {
 
 server.registerTool('ssh_forward', {
   title: 'SSH 端口转发（隧道）',
-  description: '支持本地转发（等价 ssh -L）与远程转发（等价 ssh -R）。local：把本机 127.0.0.1:localPort 经会话转发到 remoteHost:remotePort（本地监听需授权）；remote：在远端 remoteBindHost:remotePort 监听并转发回本机 localHost:localPort（需授权）。可直接用 preset 指定 MobaXterm.ini [PortForwarding] 中保存的转发规则（名称或 id），自动匹配对应会话与端口。action=list 返回运行中的隧道与 ini 中的预设规则。示例：{"action":"list"}、{"action":"start","preset":"楼宇经济-nacos"}、{"action":"start","session":"跳板机","remoteHost":"10.0.0.5","remotePort":3306}、{"action":"start","direction":"remote","session":"跳板机","remotePort":13306,"localPort":3306}、{"action":"stop","id":"f1a2b3c4"}。',
+  description: 'SSH 端口转发。start 建立隧道：local 等价 -L（本机 127.0.0.1:localPort → remoteHost:remotePort）；remote 等价 -R（远端 127.0.0.1:remotePort → 本机 localHost:localPort，仅回环）。可用 preset 指定 MobaXterm.ini [PortForwarding] 规则（名称或 id），自动匹配会话与端口。建立需授权；list/stop 管理隧道。',
   inputSchema: z.object({
-    action: z.enum(['start', 'list', 'stop']).describe('操作类型：start 建立 / list 查看 / stop 停止'),
-    direction: z.enum(['local', 'remote']).optional().describe('转发方向：local（默认，等价 -L）或 remote（等价 -R）'),
-    preset: z.string().optional().describe('MobaXterm.ini 中保存的转发规则名称或 id（start 时可用，自动匹配会话与端口）'),
-    session: z.string().optional().describe('会话 id / 名称 /「分组/名称」；使用 preset 时可省略'),
-    localPort: z.number().int().optional().describe('local：本地监听端口（0 或省略表示自动分配）；remote：本地目标端口（必填）'),
-    localHost: z.string().optional().describe('仅 remote：本地目标主机，默认 127.0.0.1'),
+    action: z.enum(['start', 'list', 'stop']).describe('start 建立 / list 查看 / stop 停止'),
+    direction: z.enum(['local', 'remote']).optional().describe('转发方向：local（默认，-L）或 remote（-R）'),
+    preset: z.string().optional().describe('ini [PortForwarding] 预设名称或 id（start 用，自动补全会话与端口）'),
+    session: z.string().optional().describe('会话 id/名称/「组/名」；用 preset 时可省'),
+    localPort: z.number().int().optional().describe('local：本机监听端口（0/省略=自动分配）；remote：本机目标端口（必填）'),
+    localHost: z.string().optional().describe('仅 remote：本机目标主机，默认 127.0.0.1'),
     remoteHost: z.string().optional().describe('仅 local：远端目标主机，默认 127.0.0.1'),
-    remoteBindHost: z.string().optional().describe('仅 remote：远端监听地址，默认 127.0.0.1（出于安全仅允许回环地址）'),
-    remotePort: z.number().int().optional().describe('local：远端目标端口（必填）；remote：远端监听端口（必填）'),
-    id: z.string().optional().describe('action=stop 时指定隧道 id；省略则停止全部'),
-    reveal: z.boolean().optional().describe('list 时仅在服务端允许时显示未遮蔽的预设主机/用户名'),
-    userApproved: z.boolean().optional().describe('仅当用户已在对话中明确授权建立隧道时传 true'),
+    remoteBindHost: z.string().optional().describe('仅 remote：远端监听地址，默认 127.0.0.1（只允许回环）'),
+    remotePort: z.number().int().optional().describe('local：远端目标端口；remote：远端监听端口（均必填）'),
+    id: z.string().optional().describe('stop 的隧道 id；省略=停止全部'),
+    reveal: z.boolean().optional().describe('list 时服务端允许则显示明文'),
+    userApproved: z.boolean().optional().describe('仅用户已明确同意时传 true；未同意不要传'),
   }),
 }, wrap(async (args) => {
   const reveal = Boolean(args.reveal && config.reveal);
@@ -640,9 +691,9 @@ server.registerTool('ssh_forward', {
 
 server.registerTool('ssh_close', {
   title: '关闭复用的 SSH 连接',
-  description: '关闭连接池中复用的 SSH 连接（不传 session 则全部关闭）。连接池默认保留最多 4 条连接、空闲 5 分钟自动回收；连接异常或执行失败会自动丢弃并重新握手。',
+  description: '关闭连接池中的复用 SSH 连接（省略 session 则全部关闭）。池默认保留 4 条、空闲 5 分钟回收。',
   inputSchema: z.object({
-    session: z.string().optional().describe('指定会话 id / 名称 /「分组/名称」；省略则关闭全部复用连接'),
+    session: z.string().optional().describe('会话 id/名称/「组/名」；省略=全部'),
   }),
 }, wrap((args) => {
   if (args.session) {
@@ -656,16 +707,16 @@ server.registerTool('ssh_close', {
 
 server.registerTool('audit_tail', {
   title: '查看审计日志',
-  description: '查看本地审计日志（默认 ~/.mobaxterm-mcp/audit.log）的最近记录：每次远程执行、授权、拒绝都会记录（命令已脱敏、不含任何密码）。可按决策结果过滤。',
+  description: '查看本地审计日志最近记录（命令已脱敏，不含密码）。',
   inputSchema: z.object({
-    limit: z.number().int().optional().describe('返回最近多少条，默认 20，上限 500'),
-    decision: z.string().optional().describe('按决策过滤，例如：已执行 / 未授权-未执行 / 拒绝 / 执行失败'),
+    limit: z.number().int().optional().describe('最近条数（默认 20，上限 500）'),
+    decision: z.string().optional().describe('按决策过滤：已执行 / 未授权-未执行 / 拒绝 / 执行失败'),
   }),
 }, wrap((args) => ok(tailAudit({ limit: args.limit, decision: args.decision }))));
 
 server.registerTool('credential_status', {
   title: '检查凭证状态',
-  description: '首次使用时先调用本工具：检查是否需要 MobaXterm 主密码、是否已安全配置、可解密多少条会话密码。不显示任何密码明文。',
+  description: '首次使用先调用：检查是否需要主密码、是否已配置、可解密会话密码数，不显示明文。',
 }, wrap(() => {
   // 运行期间若又手工写入明文，调用本工具时立即检测并加密
   const recheck = migrateLegacyCredential();
@@ -701,10 +752,10 @@ server.registerTool('credential_status', {
 
 server.registerTool('setup_master_password', {
   title: '设置主密码（首次使用）',
-  description: '首次使用时调用：传入 MobaXterm 主密码，先本地校验是否正确，再以强加密写入凭据文件。主密码仅在本机内存与密文文件中存在，绝不上传网络、不写日志。',
+  description: '设置 MobaXterm 主密码：先本地校验，再强加密写入凭据文件。仅本机、不上传、不写日志。',
   inputSchema: z.object({
-    masterPassword: z.string().optional().describe('MobaXterm 主密码。仅在需要时提供；写入后立即加密，不会回显'),
-    force: z.boolean().optional().describe('已配置时是否覆盖，默认 false'),
+    masterPassword: z.string().optional().describe('MobaXterm 主密码（加密保存，不回显）'),
+    force: z.boolean().optional().describe('已配置时覆盖，默认 false'),
   }),
 }, wrap((args) => {
   if (!passwordRequirement.密码条目数) {
@@ -742,7 +793,7 @@ server.registerTool('setup_master_password', {
 
 server.registerTool('reload_sessions', {
   title: '重新加载会话',
-  description: '在 MobaXterm 中修改会话后，重新读取 MobaXterm.ini。',
+  description: '修改 MobaXterm 会话后重新读取 ini。',
 }, wrap(() => {
   sessions = loadSessions(iniPath);
   iniForwards = loadForwards(iniPath);

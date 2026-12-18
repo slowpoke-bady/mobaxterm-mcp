@@ -58,7 +58,8 @@ export function loadConfig(argv = []) {
     reveal: process.env[ENV.reveal] === '1' || process.env[ENV.reveal] === 'true',
     localRoots: splitList(process.env[ENV.localRoots]),
     localExtensions: splitList(process.env[ENV.localExtensions]).map((e) => (e.startsWith('.') ? e : `.${e}`).toLowerCase()),
-    maxOutputBytes: 262144,
+    // stdout/stderr 各自默认上限 32KB：兼顾常规输出与 token 消耗，可传 maxBytes 放大
+    maxOutputBytes: 32768,
     help: Boolean(cli.help),
   };
   return config;
@@ -94,6 +95,9 @@ export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（�
   MOBAXTERM_POOL_IDLE_MS=<毫秒>        连接池空闲回收时间（默认 300000）
   MOBAXTERM_LOCAL_EXTENSIONS=<扩展名列表>  允许通过 SFTP 上传/下载的本地文件扩展名（如 .log,.txt,.json；不设则不限制）
   MOBAXTERM_VAULT_BACKEND=<后端>       凭据密钥存储后端：machine（默认，本机绑定）/ portable（可迁移）/ dpapi（Windows 用户绑定）
+  MOBAXTERM_ELICIT=<on|off>            是否启用授权弹窗（默认 on；off 时只用对话授权 userApproved）
+  MOBAXTERM_NATIVE_DIALOG=<on|off>      是否启用本机系统确认框（默认 on；无桌面环境自动跳过）
+  MOBAXTERM_DIALOG_TIMEOUT_MS=<毫秒>   本机弹窗等待超时（默认 60000），超时视为不同意
 
 安全说明：
   - 所有数据仅留在本机；仅通过 stdio 与 MCP 客户端通信，不上传任何互联网。

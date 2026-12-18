@@ -149,7 +149,7 @@ export function connect(session, config) {
 
 export function exec(client, command, config = {}) {
   const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 30000;
-  const max = Number(config.maxOutputBytes) > 0 ? Number(config.maxOutputBytes) : 262144;
+  const max = Number(config.maxOutputBytes) > 0 ? Number(config.maxOutputBytes) : 32768;
   return new Promise((resolve, reject) => {
     client.exec(command, (err, stream) => {
       if (err) return reject(err);
@@ -402,7 +402,7 @@ export async function download(client, session, remotePath, localPath, config) {
 }
 
 // 列出远程目录（仅元数据，不读取文件内容）
-export async function listRemote(client, remotePath, limit = 500) {
+export async function listRemote(client, remotePath, limit = 200) {
   const sftp = await sftpFor(client);
   try {
     const list = await readdirP(sftp, remotePath);
@@ -416,7 +416,7 @@ export async function listRemote(client, remotePath, limit = 500) {
         长文件名: Boolean(it.attrs.isDirectory() && it.filename.length > 100),
       }))
       .sort((a, b) => (a.类型 === b.类型 ? a.名称.localeCompare(b.名称) : a.类型 === '目录' ? -1 : 1));
-    const n = Math.max(1, Math.min(5000, Number(limit) || 500));
+    const n = Math.max(1, Math.min(5000, Number(limit) || 200));
     return {
       路径: remotePath,
       条目数: clean.length,

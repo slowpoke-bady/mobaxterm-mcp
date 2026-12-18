@@ -20,7 +20,7 @@ One MCP server, configured once, works with WorkBuddy, Claude Code, Cursor, Clin
 - [Step 3: Configure your AI client](#step-3-configure-your-ai-client)
 - [Authentication: let it connect automatically](#authentication-let-it-connect-automatically)
 - [Where is MobaXterm.ini (all install types)](#where-is-mobaxtermini-all-install-types)
-- [macOS / Linux users](#macos--linux-users)
+- [macOS / Linux users (source only)](#macos--linux-users-source-only)
 - [All Tools](#all-tools)
 - [Command Safety Policy](#command-safety-policy-whitelist--three-levels)
 - [Environment Variables](#environment-variables)
@@ -55,10 +55,10 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 | **Connection reuse** | Built-in connection pool (max 4 connections, 5-minute idle eviction) avoids repeated handshakes; broken connections are dropped and re-established; `ssh_close` closes manually |
 | **SSH tunnels** | `ssh_forward` supports both local forwarding (`-L`) and remote forwarding (`-R`); can list and start forwarding presets saved in `MobaXterm.ini` `[PortForwarding]`; start / list / stop; loopback bind only; closed on process exit |
 | **Command safety levels** | Whitelist-based 3 levels: read-only queries run directly; everything else (including unknown commands) requires user approval; dangerous commands are permanently denied. Multiline/heredoc/command substitution/shell control structures always require approval |
-| **Approval flow** | Uses MCP elicitation popup when supported; otherwise returns "approval required" without executing, and only runs with `userApproved=true` after explicit user consent in chat |
+| **Approval flow** | Mutating actions request approval: an MCP popup when the client supports it, otherwise a **native OS confirmation dialog** (Windows MessageBox / macOS dialog / Linux zenity); the action runs only after you approve. Chat approval via `userApproved=true` also works; without any confirmation it returns "approval required" and executes nothing. Dangerous commands are never executed |
 | **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
 | **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
-| **Engineering** | Node.js 18+, runs on Windows / macOS / Linux; 47 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI across 3 OS × Node 18/20/22; pushing a tag auto-builds standalone executables for Windows / macOS (Intel + ARM) / Linux and publishes them to Releases |
+| **Engineering** | Node.js 18+, native on Windows (source also runs on macOS / Linux); 49 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI on Windows × Node 18/20/22; pushing a tag auto-builds the Windows x64 standalone executable and publishes it to Releases |
 
 ---
 
@@ -89,7 +89,8 @@ If it prints `v18.x.x` or newer (e.g. `v22.23.5`), skip this. If not found, inst
 | OS | How |
 |---|---|
 | Windows | Download the **LTS** installer from https://nodejs.org and click through. Reopen the terminal afterwards |
-| macOS | Same installer, or `brew install node` |
+
+> Node for macOS / Linux is only needed when running from source there (e.g. `brew install node`); this project only ships Windows executables.
 
 Verify again with `node -v`.
 
@@ -107,7 +108,7 @@ npm install
 npm test
 ```
 
-You should see `pass 47`. You can also run `npm run lint` for syntax and forbidden-pattern checks.
+You should see `pass 49`. You can also run `npm run lint` for syntax and forbidden-pattern checks.
 
 > No git? Use "Code" → "Download ZIP" on GitHub, extract, then run `npm install`.
 
@@ -121,18 +122,15 @@ Then use `mobaxterm-mcp` as the launch command, or `npx -y mobaxterm-mcp` withou
 
 ### Option C: Prebuilt standalone executables (Releases, no Node.js required)
 
-Download the archive for your OS from [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases):
+Download the Windows archive from [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases):
 
 | OS | Download | Extracted binary |
 |---|---|---|
 | Windows x64 | `mobaxterm-mcp-windows-x64.zip` | `mobaxterm-mcp-windows-x64.exe` |
-| macOS Intel | `mobaxterm-mcp-macos-x64.tar.gz` | `mobaxterm-mcp-macos-x64` |
-| macOS Apple Silicon | `mobaxterm-mcp-macos-arm64.tar.gz` | `mobaxterm-mcp-macos-arm64` |
-| Linux x64 | `mobaxterm-mcp-linux-x64.tar.gz` | `mobaxterm-mcp-linux-x64` |
 
 In your client config, set `command` to the absolute path of that binary and leave `args` empty (you can still pass `--ini <path>` when needed).
 
-> First-run notes: on Windows SmartScreen may appear — choose "More info" → "Run anyway"; on macOS / Linux run `chmod +x <file>`, and on macOS if Gatekeeper blocks it run `xattr -d com.apple.quarantine <file>`. Verify integrity with `SHA256SUMS.txt`. Or build locally with `npm run build:sea` (output in `dist/`).
+> First-run notes: on Windows SmartScreen may appear — choose "More info" → "Run anyway". Verify integrity with `SHA256SUMS.txt`. Or build locally on Windows with `npm run build:sea` (output in `dist/`, windows-x64 only). MobaXterm is Windows-only, so no macOS / Linux executables are built.
 
 ---
 
@@ -347,9 +345,9 @@ Extra search paths:
 
 ---
 
-## macOS / Linux users
+## macOS / Linux users (source only)
 
-MobaXterm itself is Windows-only, but **this MCP server is cross-platform** (Node.js):
+MobaXterm itself is Windows-only, and this project therefore **only ships Windows executables**. The server source is Node.js, so you can still run it from source on a Mac (`node src/index.js`, install Node yourself):
 
 | Scenario | How |
 |---|---|
@@ -383,7 +381,7 @@ Find node with `which node`.
 |---|---|
 | `credential_status` | **Call first**: checks master-password requirement, configuration, decryptable count |
 | `setup_master_password` | **Second step**: verifies and encrypts the master password; `force=true` to overwrite |
-| `list_sessions` | Lists sessions; filter by `group` / `protocol` / `query` / `host` / `username` / `port` |
+| `list_sessions` | Lists sessions; filter by `group` / `protocol` / `query` / `host` / `username` / `port`; compact text by default (one line per session: `id \| group/name \| proto:port`, token-saving), `format=json` for structured output |
 | `get_session` | Get one session by id / name / `group/name` |
 | `reload_sessions` | Reload ini after editing sessions in MobaXterm |
 
@@ -401,7 +399,7 @@ Find node with `which node`.
 |---|---|
 | `ssh_upload` | Upload local file or directory recursively via SFTP; requires approval; resumable by default (`resume=false` to disable); local path must be in allowed roots and pass the extension whitelist |
 | `ssh_download` | Download remote file or directory recursively into allowed local roots; resumable by default (`resume=false` to disable) |
-| `ssh_list` | List a remote directory read-only (name/type/size/mtime), default 500, max 5000 entries |
+| `ssh_list` | List a remote directory read-only (name/type/size/mtime), default 200, max 5000 entries |
 
 ### Connections, tunnels & audit
 
@@ -429,14 +427,16 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 
 > Default-deny: new commands or new flags never slip through; they just trigger one approval request.
 
-**Timeout & output limits**: `ssh_exec` defaults to 30 s (`timeoutMs` 1000–600000, or `MOBAXTERM_SSH_TIMEOUT`); on timeout it sends `KILL` before closing the channel. `stdout`/`stderr` each capped at 256 KB (`maxBytes` 1 KB–10 MB), truncated on byte boundaries without garbled characters, flagged `truncated: true`. Not suitable for interactive commands (`top`, `vim`, `less`).
+**Timeout & output limits**: `ssh_exec` defaults to 30 s (`timeoutMs` 1000–600000, or `MOBAXTERM_SSH_TIMEOUT`); on timeout it sends `KILL` before closing the channel. `stdout`/`stderr` each capped at 32 KB by default (`maxBytes` 1 KB–10 MB), truncated on byte boundaries without garbled characters, flagged `truncated: true` (with a hint to raise `maxBytes`). Not suitable for interactive commands (`top`, `vim`, `less`). Tool results are compact JSON (no indentation) to reduce token usage.
 
 **Approval methods**:
 
-1. **Popup (preferred)**: when the client supports MCP elicitation, the server asks for confirmation; runs only if you tick approve.
-2. **Chat fallback**: otherwise the tool returns `需要授权=true, 已执行=false` with the command and reason; the AI may only retry with `userApproved=true` after your explicit consent in chat.
+1. **Chat approval (most reliable)**: mutating actions first return `需要授权=true, 已执行=false` with command and reason and execute nothing. Only after your explicit consent in chat may the AI retry with `userApproved=true`, which skips the popup, executes, and is audited as `userApproved`.
+2. **Popup**: when the AI has not passed `userApproved` and the client declares MCP elicitation support, the server sends an MCP approval request; it runs only after you tick approve and Accept. Decline or cancel means no execution.
+3. **Native OS dialog (fallback)**: when the client does not show a popup — no elicitation support, request failure, or an instant cancel (client has no popup UI) — the server shows a native dialog on your desktop: Windows MessageBox (Yes/No), macOS osascript dialog (Allow/Deny), Linux zenity (requires `zenity` installed). It runs only if you approve; deny, close or timeout (default 60 s) means no execution. Dialog title is `mobaxterm-mcp 授权确认` and it shows the session, command and reason.
+4. **Disabling dialogs**: `MOBAXTERM_ELICIT=off` disables MCP popups; `MOBAXTERM_NATIVE_DIALOG=off` disables native dialogs. With both off, only chat approval (`userApproved`) is used.
 
-**Audit log**: every remote execution, upload/download, approval or denial is appended to `~/.mobaxterm-mcp/audit.log` (JSONL). Fields: time, tool, session (id/name/masked host/port), command (redacted: `-p<password>` / `--password=` become `***`), level, reason, decision (executed / unapproved-not-executed / denied / failed), approval source (whitelist / elicitation / userApproved), exit code, duration. **No passwords, keys or output bodies are logged.** Read via `audit_tail` or directly; override path with `MOBAXTERM_AUDIT_LOG`; file permissions owner-only.
+**Audit log**: every remote execution, upload/download, approval or denial is appended to `~/.mobaxterm-mcp/audit.log` (JSONL). Fields: time, tool, session (id/name/masked host/port), command (redacted: `-p<password>` / `--password=` become `***`), level, reason, decision (executed / unapproved-not-executed / denied / failed), approval source (whitelist / elicitation / native dialog / userApproved), exit code, duration. **No passwords, keys or output bodies are logged.** Read via `audit_tail` or directly; override path with `MOBAXTERM_AUDIT_LOG`; file permissions owner-only.
 
 > Upload (`ssh_upload`) and opening a tunnel (`ssh_forward start`) are also changes and follow the approval flow. Pipes/chains are inspected segment by segment; any non-read-only segment downgrades to "approval required".
 
@@ -461,6 +461,9 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 | `MOBAXTERM_LOCAL_ROOTS` | Allowed local roots for SFTP (`;` or `:` separated) |
 | `MOBAXTERM_LOCAL_EXTENSIONS` | Allowed local file extensions for SFTP (e.g. `.log,.txt,.json`; no restriction when unset) |
 | `MOBAXTERM_VAULT_BACKEND` | Credential key backend: `machine` (default) / `portable` / `dpapi` (Windows only) |
+| `MOBAXTERM_ELICIT` | MCP client popup switch: default `on`; `off` disables |
+| `MOBAXTERM_NATIVE_DIALOG` | Native OS dialog switch: default `on`; `off` disables (auto-skipped on headless systems) |
+| `MOBAXTERM_DIALOG_TIMEOUT_MS` | Native dialog timeout ms (default 60000, range 5000–300000); timeout means deny |
 
 CLI flags: `--ini`, `--key`, `--passphrase`, `--password`, `--agent`, `--timeout`, `--help`. Run `node src/index.js --help`.
 
@@ -478,7 +481,7 @@ A: Verify the master password in `~/.mobaxterm-mcp/credentials.json`; make sure 
 A: Set `MOBAXTERM_INI_PATH`.
 
 **Q: Does it work on Mac?**
-A: Yes. The server is cross-platform; only MobaXterm itself has no Mac build.
+A: MobaXterm is Windows-only and this project only ships Windows executables. On a Mac you can run it from source (`node src/index.js`, install Node yourself) — see the [macOS section](#macos--linux-users-source-only).
 
 **Q: Are passwords uploaded?**
 A: No. Everything is decrypted locally in memory.

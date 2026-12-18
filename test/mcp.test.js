@@ -43,7 +43,16 @@ test('MCP server lists tools and calls list_sessions with masked fields', async 
     }
 
     const result = await client.callTool({ name: 'list_sessions', arguments: {} });
-    const payload = JSON.parse(result.content[0].text);
+    const text = result.content[0].text;
+    assert.ok(text.startsWith('数量: 2 | 已显示明文: false'), `unexpected header: ${text}`);
+    assert.equal(text.trim().split('\n').length, 3, 'header + 2 lines');
+    assert.ok(!text.includes('203.0.113.10'));
+    assert.ok(!text.includes('198.51.100.20'));
+    assert.ok(text.includes('| web | ssh:22 | 用户名:有'));
+    assert.ok(text.includes('| test-group/db | ssh:22 | 用户名:有'));
+
+    const jsonResult = await client.callTool({ name: 'list_sessions', arguments: { format: 'json' } });
+    const payload = JSON.parse(jsonResult.content[0].text);
     assert.equal(payload.数量, 2);
     assert.equal(payload.已显示明文, false);
     assert.ok(payload.会话.every((s) => !('host' in s)));

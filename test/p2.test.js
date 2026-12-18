@@ -93,7 +93,7 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
     command: process.execPath,
     args: ['src/index.js', '--ini', ini],
     cwd: process.cwd(),
-    env: { ...process.env, MOBAXTERM_AUDIT_LOG: audit, MOBAXTERM_MASTER_PASSWORD: '' },
+    env: { ...process.env, MOBAXTERM_AUDIT_LOG: audit, MOBAXTERM_MASTER_PASSWORD: '', MOBAXTERM_NATIVE_DIALOG: 'off' },
     stderr: 'pipe',
   });
   const client = new Client({ name: 'elicit-test', version: '1.0.0' }, { capabilities: { elicitation: {} } });
@@ -103,6 +103,7 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
     popups.push(req);
     if (mode === 'accept') return { action: 'accept', content: { authorize: true } };
     if (mode === 'accept-string') return { action: 'accept', content: { authorize: 'Yes' } };
+    if (mode === 'cancel') return { action: 'cancel' };
     return { action: 'decline', content: { authorize: false } };
   });
   try {
@@ -131,6 +132,20 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
     const d2b = JSON.parse(r2b.content[0].text);
     assert.notEqual(d2b.需要授权, true);
     assert.equal(popups.length, 3);
+
+    // 2c) 客户端声明支持 elicitation 却不弹窗、直接返回 cancel：
+    //     应提示改用对话授权；用户对话中同意后带 userApproved=true 重试，直接执行且不再弹窗
+    mode = 'cancel';
+    const r2c = await client.callTool({ name: 'ssh_exec', arguments: { session: 'vm', command: 'touch /tmp/p2_probe' } });
+    const d2c = JSON.parse(r2c.content[0].text);
+    assert.equal(d2c.已执行, false);
+    assert.equal(d2c.需要授权, true);
+    assert.ok(String(d2c.说明).includes('userApproved=true'));
+    assert.equal(popups.length, 4);
+    const r2d = await client.callTool({ name: 'ssh_exec', arguments: { session: 'vm', command: 'touch /tmp/p2_probe', userApproved: true } });
+    const d2d = JSON.parse(r2d.content[0].text);
+    assert.notEqual(d2d.需要授权, true);
+    assert.equal(popups.length, 4, '带 userApproved=true 时不应再弹窗');
 
     // 3) 审计日志：未授权一条 + 已授权后执行失败一条（来源为弹窗）
     const auditRes = await client.callTool({ name: 'audit_tail', arguments: { limit: 20 } });

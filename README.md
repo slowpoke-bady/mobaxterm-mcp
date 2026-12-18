@@ -20,7 +20,7 @@
 - [第三步：配置你的 AI 客户端](#第三步配置你的-ai-客户端)
 - [认证：让它自动连上服务器](#认证让它自动连上服务器)
 - [MobaXterm.ini 在哪（各种安装方式）](#mobaxtermini-在哪各种安装方式)
-- [macOS / Linux 用户](#macos--linux-用户)
+- [macOS / Linux 用户（仅源码运行）](#macos--linux-用户仅源码运行)
 - [所有工具](#所有工具)
 - [命令安全策略](#命令安全策略白名单制--三级分级)
 - [全部环境变量](#全部环境变量)
@@ -55,10 +55,10 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | **连接复用** | 内置连接池（默认最多 4 条、空闲 5 分钟回收），同一会话重复调用免去重复握手；连接异常自动丢弃重建；`ssh_close` 手动关闭 |
 | **SSH 隧道** | `ssh_forward` 同时支持本地转发（`-L`）与远程转发（`-R`）；可读取并使用 MobaXterm.ini `[PortForwarding]` 段保存的转发预设；支持 start / list / stop，仅允许回环监听，随进程退出自动关闭 |
 | **命令安全分级** | 白名单制三级：只读查询直接放行；其余一切（含未知命令）需用户授权；危险命令永久拒绝。多行/heredoc/命令替换/shell 控制结构一律需授权 |
-| **授权机制** | 优先走 MCP 弹窗授权（elicitation）；客户端不支持弹窗时返回「需要授权」且不执行，用户对话中明确同意后才可 `userApproved=true` 执行 |
+| **授权机制** | 改动操作先请求授权：客户端支持时弹 MCP 弹窗，否则直接弹**本机系统确认框**（Windows MessageBox / macOS 弹窗 / Linux zenity），用户点同意才执行；也支持在对话中明确同意后由 AI 带 `userApproved=true` 重试；无法弹窗时返回「需要授权」不执行；危险命令永不执行 |
 | **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
-| **工程化** | Node.js 18+，Windows / macOS / Linux 均可运行；47 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 3 系统 × Node 18/20/22；打 tag 自动构建 Windows / macOS（Intel+ARM）/ Linux 单文件可执行包并发布到 Releases |
+| **工程化** | Node.js 18+，Windows 原生支持（源码亦可在 macOS / Linux 运行）；49 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 Windows × Node 18/20/22；打 tag 自动构建 Windows x64 单文件可执行包并发布到 Releases |
 
 ---
 
@@ -89,7 +89,8 @@ node -v
 | 系统 | 做法 |
 |---|---|
 | Windows | 到 https://nodejs.org 下载 **LTS 版**安装包，双击一路下一步。装完重新打开终端 |
-| macOS | 同上下载 macOS 安装包；或用 `brew install node` |
+
+> 仅在源码方式运行于 macOS / Linux 时才需要对应系统的 Node（如 `brew install node`）；本项目只发布 Windows 可执行包。
 
 装完再跑一次 `node -v` 确认。
 
@@ -111,7 +112,7 @@ npm install
 npm test
 ```
 
-看到 `pass 47` 之类的输出即成功。还可运行 `npm run lint` 做语法与禁用写法检查。
+看到 `pass 49` 之类的输出即成功。还可运行 `npm run lint` 做语法与禁用写法检查。
 
 > 不会用 git？直接到 GitHub 页面点 "Code" → "Download ZIP"，解压后进入目录执行 `npm install`。
 
@@ -125,19 +126,16 @@ npm install -g mobaxterm-mcp
 
 ### 方式 C：下载免安装可执行包（Releases，无需 Node.js）
 
-到 [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases) 下载对应系统的压缩包，解压即用：
+到 [Releases](https://github.com/slowpoke-bady/mobaxterm-mcp/releases) 下载 Windows 压缩包，解压即用：
 
 | 系统 | 下载文件 | 解压后 |
 |---|---|---|
 | Windows x64 | `mobaxterm-mcp-windows-x64.zip` | `mobaxterm-mcp-windows-x64.exe` |
-| macOS Intel | `mobaxterm-mcp-macos-x64.tar.gz` | `mobaxterm-mcp-macos-x64` |
-| macOS Apple Silicon | `mobaxterm-mcp-macos-arm64.tar.gz` | `mobaxterm-mcp-macos-arm64` |
-| Linux x64 | `mobaxterm-mcp-linux-x64.tar.gz` | `mobaxterm-mcp-linux-x64` |
 
 客户端配置里把 `command` 指向该可执行文件的绝对路径，`args` 留空即可（需要自定义 ini 时仍可传 `--ini <路径>`）。
 
-> 首次运行提示：Windows 可能弹出 SmartScreen，点「更多信息 → 仍要运行」；macOS / Linux 执行 `chmod +x <文件>`，macOS 若提示已损坏执行 `xattr -d com.apple.quarantine <文件>`。
-> 校验完整性：对比 `SHA256SUMS.txt` 中的哈希。也可自行构建：`npm run build:sea`（产物在 `dist/`）。
+> 首次运行提示：Windows 可能弹出 SmartScreen，点「更多信息 → 仍要运行」。
+> 校验完整性：对比 `SHA256SUMS.txt` 中的哈希。也可自行在 Windows 上构建：`npm run build:sea`（产物在 `dist/`，仅 windows-x64）。MobaXterm 只有 Windows 版，因此不构建 macOS / Linux 可执行包。
 
 ---
 
@@ -366,9 +364,9 @@ npm run setup
 
 ---
 
-## macOS / Linux 用户
+## macOS / Linux 用户（仅源码运行）
 
-MobaXterm 本身只有 Windows 版，但**本 MCP 服务跨平台**（Node.js 实现），Mac 上完全可用：
+MobaXterm 本身只有 Windows 版，本项目也因此**只发布 Windows 可执行包**；但服务源码是 Node.js 实现，如有需要在 Mac 上用源码运行（`node src/index.js`，自行安装 Node），功能可用：
 
 | 场景 | 做法 |
 |---|---|
@@ -402,7 +400,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 |---|---|
 | `credential_status` | **首次使用先调用**：检查是否需要主密码、是否已配置、可解密条目数、支持的加密版本 |
 | `setup_master_password` | **首次使用第二步**：传入主密码，校验后加密写入；`force=true` 可覆盖 |
-| `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` / `host` / `username` / `port` 筛选 |
+| `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` / `host` / `username` / `port` 筛选；默认紧凑文本（每行 `id \| 组/名 \| 协议:端口`，省 token），`format=json` 返回结构化 |
 | `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话详情 |
 | `reload_sessions` | 在 MobaXterm 里改了会话后重新加载 ini |
 
@@ -420,7 +418,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 |---|---|
 | `ssh_upload` | SFTP 上传本地文件或目录（目录递归创建并上传）；属于写操作，需用户授权；默认断点续传（`resume=false` 关闭）；本地路径须在允许目录与扩展名白名单内 |
 | `ssh_download` | SFTP 下载远程文件或目录（目录递归下载）到允许的本地目录；默认断点续传（`resume=false` 关闭） |
-| `ssh_list` | 只读列出远程目录内容（名称/类型/大小/修改时间），默认 500 条、最多 5000 条 |
+| `ssh_list` | 只读列出远程目录内容（名称/类型/大小/修改时间），默认 200 条、最多 5000 条 |
 
 ### 连接、隧道与审计
 
@@ -448,14 +446,16 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 
 > 白名单策略是「默认拒绝」：新命令或带新参数的命令不会被误放行，只会触发一次授权。
 
-**超时与输出限制**：`ssh_exec` 默认 30 秒超时（可用 `timeoutMs` 覆盖，范围 1000–600000 毫秒；也可用 `MOBAXTERM_SSH_TIMEOUT` 改默认），超时会先发 `KILL` 信号再断开通道；`stdout`/`stderr` 各自上限 256 KB（可用 `maxBytes` 覆盖，范围 1 KB–10 MB），按字节截断并标记 `truncated: true`，不会截出乱码。交互式命令（`top`、`vim`、`less`）不适用。
+**超时与输出限制**：`ssh_exec` 默认 30 秒超时（可用 `timeoutMs` 覆盖，范围 1000–600000 毫秒；也可用 `MOBAXTERM_SSH_TIMEOUT` 改默认），超时会先发 `KILL` 信号再断开通道；`stdout`/`stderr` 各自默认上限 32 KB（可用 `maxBytes` 覆盖，范围 1 KB–10 MB），按字节截断并标记 `truncated: true`（同时提示可加大 `maxBytes`），不会截出乱码。交互式命令（`top`、`vim`、`less`）不适用。工具返回统一为紧凑 JSON（无缩进），进一步减少 token 消耗。
 
 **授权方式**：
 
-1. **弹窗授权（优先）**：客户端支持 MCP 交互（elicitation）时，服务会发起授权请求，由你在客户端界面勾选「授权执行该操作」后才执行；拒绝或取消则不执行。
-2. **对话授权（兜底）**：客户端不支持弹窗时，工具返回 `需要授权=true, 已执行=false` 并列出命令与原因，不执行任何操作；只有你在对话中明确同意后，AI 才能带 `userApproved=true` 重新调用并执行。
+1. **对话授权（最稳）**：改动操作默认返回 `需要授权=true, 已执行=false` 并列出命令与原因，不执行任何操作；只有你在对话中明确同意后，AI 才能带 `userApproved=true` 重试并执行。带 `userApproved=true` 的请求不再弹窗，直接执行并记入审计（来源 `userApproved`）。
+2. **弹窗授权**：AI 未带 `userApproved` 且客户端声明支持 MCP elicitation 时，服务会发起 MCP 弹窗授权，勾选「授权执行」并 Accept 后才执行；拒绝或取消则不执行。
+3. **本机系统弹窗（兜底）**：客户端不弹窗时——不支持 elicitation、请求失败、或声明支持却在瞬间返回取消（说明客户端没有弹窗界面）——服务会在本机桌面弹出系统确认框：Windows 为 MessageBox（是/否），macOS 为 osascript 对话框（允许/拒绝），Linux 需安装 `zenity`（允许/拒绝）。点同意才执行，拒绝、关闭或超时（默认 60 秒）均不执行。弹窗标题为 `mobaxterm-mcp 授权确认`，内容含会话、命令与判定原因。
+4. **关闭弹窗**：`MOBAXTERM_ELICIT=off` 关闭 MCP 弹窗，`MOBAXTERM_NATIVE_DIALOG=off` 关闭本机系统弹窗；两者都关闭后只走对话授权 `userApproved`。
 
-**审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写。
+**审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / 本地弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写。
 
 > 上传文件（`ssh_upload`）与建立隧道（`ssh_forward start`）同样属于改动操作，需走上述授权流程。只读查询的管道/串联命令逐段审查，任一段不是只读即降级为「需授权」。
 
@@ -480,6 +480,9 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `MOBAXTERM_LOCAL_ROOTS` | SFTP 允许的本地目录（`;` 或 `:` 分隔） |
 | `MOBAXTERM_LOCAL_EXTENSIONS` | SFTP 允许的本地文件扩展名白名单（如 `.log,.txt,.json`；不设则不限制） |
 | `MOBAXTERM_VAULT_BACKEND` | 凭据密钥存储后端：`machine`（默认）/ `portable` / `dpapi`（仅 Windows） |
+| `MOBAXTERM_ELICIT` | MCP 客户端弹窗开关：默认 `on`；`off` 关闭 |
+| `MOBAXTERM_NATIVE_DIALOG` | 本机系统确认框开关：默认 `on`；`off` 关闭（无桌面环境自动跳过） |
+| `MOBAXTERM_DIALOG_TIMEOUT_MS` | 本机弹窗等待超时毫秒（默认 60000，范围 5000–300000），超时视为不同意 |
 
 命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。运行 `node src/index.js --help` 查看中文帮助。
 
@@ -497,7 +500,7 @@ A：① 确认 `~/.mobaxterm-mcp/credentials.json` 里主密码正确；② 确�
 A：用 `MOBAXTERM_INI_PATH` 明确指定路径。参见[上面表格](#mobaxtermini-在哪各种安装方式)。
 
 **Q：Mac 上能用吗？**
-A：能。服务跨平台，只是 MobaXterm 本身没有 Mac 版。把 ini 拷到 Mac 或指定路径即可，参见[macOS 章节](#macos--linux-用户)。
+A：MobaXterm 只有 Windows 版，本项目也只提供 Windows 可执行包；Mac 上如需使用，只能用源码方式 `node src/index.js` 运行（自行安装 Node），把 ini 拷到 Mac 或指定路径即可，参见[macOS 章节](#macos--linux-用户仅源码运行)。
 
 **Q：密码会上传吗？**
 A：不会。所有解密在本地内存完成，不写日志、不回传、不打包。详见[隐私与安全](#隐私与安全)。

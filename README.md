@@ -219,25 +219,34 @@ Cline 设置里找到 "MCP Servers" → "Add Server"，填入：
 
 ## 认证：让它自动连上服务器
 
-### 推荐：复用 MobaXterm 已保存的密码
+### 推荐：复用 MobaXterm 已保存的密码（首次使用自动引导）
 
 如果你在 MobaXterm 里连服务器时勾过"保存密码"，只需告诉本服务你的 **MobaXterm 主密码**，它就能在本地解密并自动连接，不用逐台服务器配置。
 
-**配置主密码**（二选一）：
+**首次使用只需两步，全部由工具引导完成：**
 
-**方式 1 — 凭据文件（推荐，持久）**
+1. 在 AI 客户端里调用工具 **`credential_status`（检查凭证状态）**。
+   - 它会自动读取 `MobaXterm.ini`，判断是否需要主密码、是否已配置，并返回下一步提示。
+   - 示例返回：`需要主密码=true`、`加密条目数=35`、`主密码已配置=false`、`下一步=请调用「设置主密码」工具…`
+2. 若提示需要主密码，调用工具 **`setup_master_password`（设置主密码）**，参数：
+   ```json
+   { "masterPassword": "你的MobaXterm主密码" }
+   ```
+   - 服务会先用真实 ini 条目**校验主密码是否正确**，校验通过后才写入。
+   - 写入的是**密文**，不是明文密码；之后自动解密出会话密码并立即生效（无需重启当前客户端，其他客户端重启后生效）。
 
-在 `~/.mobaxterm-mcp/credentials.json` 写入：
+**写入后磁盘上有什么？**
 
-```json
-{
-  "masterPassword": "你的MobaXterm主密码"
-}
-```
+| 文件 | 内容 |
+|---|---|
+| `~/.mobaxterm-mcp/credentials.json` | 仅密文：AES-256-GCM 的 `ciphertext` / `iv` / `tag` / `salt`，**没有任何明文密码** |
+| `~/.mobaxterm-mcp/.vault.key` | 独立随机 256 位密钥（隐藏文件） |
 
-Windows 实际路径：`C:\Users\<你的用户名>\.mobaxterm-mcp\credentials.json`
+**加密强度**：256 位随机密钥 + scrypt（N=131072, r=8, p=1）派生 + AES-256-GCM 认证加密 + 本机指纹绑定。密文与密钥**分开存放**，只拿到其中一个文件无法解密；换机器后需重新设置。明文只存在于内存，不写日志、不回传工具、**不上传互联网**。
 
-**方式 2 — 环境变量（临时，不落盘）**
+**旧版明文自动迁移**：如果你之前手工在 `credentials.json` 里明文写过 `masterPassword`，服务启动时会自动把它转成上述加密格式并删除明文字段。
+
+**临时方式 — 环境变量（不落盘）**
 
 在客户端配置的 `env` 里加：
 
@@ -245,11 +254,7 @@ Windows 实际路径：`C:\Users\<你的用户名>\.mobaxterm-mcp\credentials.js
 "env": { "MOBAXTERM_MASTER_PASSWORD": "你的MobaXterm主密码" }
 ```
 
-生成凭据文件模板：
-
-```bash
-node -e "require('./src/credentials.js').ensureCredentialFile()"
-```
+环境变量优先级高于凭据文件，适合临时调试；明文会出现在客户端配置里，注意不要分享该配置。
 
 ### 其他认证方式（没用 MobaXterm 存密码时）
 
@@ -319,6 +324,8 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 
 | 工具 | 用途 |
 |---|---|
+| `credential_status` | **首次使用先调用**：检查是否需要主密码、是否已配置、可解密条目数 |
+| `setup_master_password` | **首次使用第二步**：传入主密码，校验后加密写入；`force=true` 可覆盖 |
 | `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` 过滤 |
 | `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话 |
 | `ssh_test` | 测试连通性与延迟 |
@@ -371,7 +378,8 @@ A：不会。所有解密在本地内存完成，不写日志、不回传、不�
 - **零上传**：无遥测、无外部网络请求；只有你显式触发的 SSH 会话才产生连接。
 - **本地解密**：MobaXterm 保存的密码只用你提供的主密码在本机解密，不发送到任何地方。
 - **内存驻留**：解密后的密码只在内存中，不写文件、不写日志、不通过工具回传。
-- **凭据隔离**：主密码文件位于项目目录之外（`~/.mobaxterm-mcp/`），不会被 git 提交或打包进发布物。
+- **加密落盘**：通过 `setup_master_password` 写入的主密码以 AES-256-GCM 密文保存；256 位随机密钥放在独立隐藏文件 `.vault.key`，两者分离，只拿到一个文件无法解密；密钥派生使用 scrypt 高成本算法并绑定本机。
+- **凭据隔离**：主密码文件位于项目目录之外（`~/.mobaxterm-mcp/`），不会被 git 提交或打包进发布物。旧版明文写入会在启动时自动迁移为密文。
 - **输出遮蔽**：工具默认遮蔽主机与用户名，需显式开启 `MOBAXTERM_REVEAL_SENSITIVE=1` 且单次传 `reveal: true` 才显示明文。
 
 ---

@@ -6,7 +6,14 @@ import iconv from 'iconv-lite';
 import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { findSession, loadSessions, maskText, publicSession } from './sessions.js';
 import { connect, download, exec, upload } from './ssh.js';
-import { loadMasterPassword, loadDecryptedPasswords, passwordForSession } from './credentials.js';
+import {
+  loadMasterPassword,
+  loadDecryptedPasswords,
+  passwordForSession,
+  detectMasterPasswordRequired,
+  verifyMasterPassword,
+  saveEncryptedMasterPassword,
+} from './credentials.js';
 
 const config = loadConfig(process.argv.slice(2));
 if (config.help) {
@@ -23,17 +30,23 @@ if (!iniPath) {
 let sessions = loadSessions(iniPath);
 process.stderr.write(`已从 ${maskText(iniPath)} 加载 ${sessions.length} 个会话\n`);
 
+// 首次使用检测：判断 ini 是否需要主密码；若需要但未配置，提示调用「设置主密码」工具。
+const decodeIni = (buf) => iconv.decode(buf, 'gbk');
+const passwordRequirement = detectMasterPasswordRequired(iniPath, decodeIni);
+
 // 若提供了主密码，则在本地从 MobaXterm 加密存储构建「会话 -> 密码」映射（仅内存，不落盘、不上传）
-const masterPassword = loadMasterPassword();
-const decodedPasswords = loadDecryptedPasswords(iniPath, masterPassword, (buf) => iconv.decode(buf, 'gbk'));
+let masterPassword = loadMasterPassword();
+let decodedPasswords = loadDecryptedPasswords(iniPath, masterPassword, decodeIni);
 config.sessionPasswords = {
   get(session) { return passwordForSession(session, decodedPasswords); },
   size: decodedPasswords.size,
 };
 if (masterPassword) {
   process.stderr.write(`本地解密出 ${decodedPasswords.size} 条会话密码（仅内存使用）\n`);
+} else if (passwordRequirement.需要主密码) {
+  process.stderr.write(`检测到 ${passwordRequirement.加密条目数} 条主密码加密的会话密码，尚未配置。请调用「检查凭证状态」与「设置主密码」工具。\n`);
 } else {
-  process.stderr.write('未提供主密码，将使用通用凭证方式（私钥 / agent / 密码）\n');
+  process.stderr.write('未检测到需主密码解密的条目，将使用通用凭证方式（私钥 / agent / 密码）\n');
 }
 
 const server = new McpServer({
@@ -166,6 +179,65 @@ server.registerTool('ssh_download', {
   } finally {
     client.end();
   }
+}));
+
+server.registerTool('credential_status', {
+  title: '检查凭证状态',
+  description: '首次使用时先调用本工具：检查是否需要 MobaXterm 主密码、是否已安全配置、可解密多少条会话密码。不显示任何密码明文。',
+}, wrap(() => {
+  const configured = Boolean(masterPassword);
+  return ok({
+    需要主密码: passwordRequirement.需要主密码,
+    加密条目数: passwordRequirement.加密条目数,
+    密码条目数: passwordRequirement.密码条目数,
+    已设置主密码标记: passwordRequirement.主密码标记,
+    判断依据: passwordRequirement.依据,
+    主密码已配置: configured,
+    可解密会话密码数: decodedPasswords.size,
+    存储方式: '密文 + 独立随机密钥文件（AES-256-GCM + scrypt + 本机绑定）',
+    下一步: passwordRequirement.需要主密码
+      ? (configured ? '主密码已配置；若连接失败请确认该会话已在 MobaXterm 保存密码。' : '请调用「设置主密码」工具，传入 MobaXterm 主密码。')
+      : '无需主密码；连接失败时可改用私钥 / agent / 密码凭证。',
+  });
+}));
+
+server.registerTool('setup_master_password', {
+  title: '设置主密码（首次使用）',
+  description: '首次使用时调用：传入 MobaXterm 主密码，先本地校验是否正确，再以强加密写入凭据文件。主密码仅在本机内存与密文文件中存在，绝不上传网络、不写日志。',
+  inputSchema: z.object({
+    masterPassword: z.string().optional().describe('MobaXterm 主密码。仅在需要时提供；写入后立即加密，不会回显'),
+    force: z.boolean().optional().describe('已配置时是否覆盖，默认 false'),
+  }),
+}, wrap((args) => {
+  if (!passwordRequirement.需要主密码) {
+    return ok({ 需要主密码: false, 说明: '当前 MobaXterm.ini 中没有主密码加密条目，无需设置主密码。' });
+  }
+  if (masterPassword && !args.force) {
+    return ok({ 已配置: true, 说明: '主密码已配置。如需更换，请传入 force=true 并设置新的 masterPassword。' });
+  }
+  const pwd = (args.masterPassword || '').trim();
+  if (!pwd) {
+    return ok({
+      需要输入: true,
+      请提供: 'masterPassword（你在 MobaXterm 中设置的主密码）',
+      说明: '请先在 MobaXterm 中确认主密码可正常打开会话。输入后本地校验并加密写入，不上传互联网。',
+    });
+  }
+  if (!verifyMasterPassword(iniPath, pwd, decodeIni)) {
+    throw new Error('主密码校验失败：无法解密 MobaXterm.ini 中的密码条目，请确认主密码是否正确。');
+  }
+  const saved = saveEncryptedMasterPassword(pwd);
+  masterPassword = pwd;
+  decodedPasswords = loadDecryptedPasswords(iniPath, masterPassword, decodeIni);
+  config.sessionPasswords.size = decodedPasswords.size;
+  return ok({
+    成功: true,
+    可解密会话密码数: decodedPasswords.size,
+    加密方案: 'AES-256-GCM（256 位密钥） + scrypt（N=131072,r=8,p=1） + 本机绑定',
+    存储说明: '凭据文件仅保存密文；解密所需的随机密钥单独存放在隐藏文件中，两个文件缺一不可。',
+    注意: '其他已运行的 MCP 客户端需重启后才能读取新配置。',
+    密钥文件: saved.keyFile,
+  });
 }));
 
 server.registerTool('reload_sessions', {

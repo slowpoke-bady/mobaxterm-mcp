@@ -3,9 +3,8 @@ import path from 'node:path';
 import { Client } from 'ssh2';
 
 export const AUTH_HINT = [
-  '认证失败。请确认已在 ~/.mobaxterm-mcp/credentials.json 配置正确的 MobaXterm 主密码',
-  '（或 env MOBAXTERM_MASTER_PASSWORD），且该会话已在 MobaXterm 中保存密码；',
-  '也可改用 MOBAXTERM_SSH_KEY / SSH_AUTH_SOCK / MOBAXTERM_SSH_PASSWORD。',
+  '认证失败。请先调用「检查凭证状态」工具：若提示需要主密码且未配置，再调用「设置主密码」工具输入 MobaXterm 主密码（本地加密保存）。',
+  '同时确认该会话已在 MobaXterm 中保存密码；也可改用 MOBAXTERM_SSH_KEY / SSH_AUTH_SOCK / MOBAXTERM_SSH_PASSWORD。',
 ].join('');
 const isAuthError = (msg = '') => /auth|permission denied|all configured|keyboard-interactive|none/i.test(String(msg));
 

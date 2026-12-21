@@ -1,6 +1,6 @@
 {
   "name": "mobaxterm-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server for MobaXterm sessions and SSH operations. Local-only, no telemetry. / 让 AI 助手安全操作 MobaXterm 保存的 SSH 会话",
   "repository": {
     "type": "git",

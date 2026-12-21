@@ -71,7 +71,7 @@ if (masterPassword) {
 
 const server = new McpServer({
   name: 'mobaxterm-mcp',
-  version: '1.0.0',
+  version: '1.1.0',
 });
 
 // 连接复用池 + 空闲回收 + 端口转发管理器（隧道使用独立连接，随隧道关闭而断开）

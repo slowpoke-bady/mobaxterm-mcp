@@ -8,6 +8,7 @@ import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { filterSessions, findSession, loadForwards, loadSessions, maskText, publicForward, publicSession } from './sessions.js';
 import { connect, download, exec, listRemote, upload } from './ssh.js';
 import { classifyCommand } from './safety.js';
+import { explainCommand, explainUpload } from './explain.js';
 import {
   buildKillCommand, buildListCommand, buildOutputCommand, buildStartCommand, buildStatusCommand,
   newTaskId, parseKill, parseList, parseStatus,
@@ -101,14 +102,17 @@ const resolve = (args) => {
   return session;
 };
 
-// 本机系统弹窗（原生确认框）：客户端不弹窗时的本机兜底，用户点「是/允许」才执行。
+// 本机系统弹窗（Windows 为浏览器 HTML 弹窗，macOS/Linux 为系统原生确认框）：
+// 客户端不弹窗时的本机兜底，用户点「授权执行 / 允许」才执行。
 // 返回 null 表示本机无法弹窗（无桌面环境 / 程序缺失 / 被环境变量关闭），调用方继续走对话授权。
-async function askNativeDialog({ action, detail }) {
+async function askNativeDialog({ action, purpose, detail }) {
   const timeoutMs = Number(process.env.MOBAXTERM_DIALOG_TIMEOUT_MS) || 60000;
   const r = await showNativeConfirm({
-    title: 'mobaxterm-mcp 授权确认',
+    title: 'MobaXterm MCP 授权确认',
     timeoutMs,
-    message: `${action}\n\n${detail}\n\n是否允许执行？\n点「是 / 允许」执行；点「否 / 拒绝」不执行。`,
+    action,
+    purpose,
+    detail,
   });
   process.stderr.write(`本机弹窗结果：${r.result}${r.reason ? `（${r.reason}）` : ''}\n`);
   if (r.result === 'approve') {
@@ -127,11 +131,16 @@ async function askNativeDialog({ action, detail }) {
 // 2) 客户端支持 MCP elicitation 且未禁用（MOBAXTERM_ELICIT != off）时，先走 MCP 授权弹窗；
 // 3) 客户端不支持 elicitation，或声明支持却立即返回 cancel（无弹窗界面的客户端）→ 本机系统弹窗兜底；
 // 4) 以上都不可用 → 返回“需要授权”，引导用户在对话中确认后带 userApproved=true 重试。
-async function authorizeAction({ action, detail, userApproved }) {
+// purpose 是给用户看的中文用途说明（这个命令/操作是干什么的），会显示在授权弹窗里。
+async function authorizeAction({ action, purpose, detail, userApproved }) {
   if (userApproved === true) {
     process.stderr.write(`用户已在对话中授权：${action}\n`);
     return { approved: true, source: 'userApproved' };
   }
+  const messageLines = ['是否授权执行？', action];
+  if (purpose) messageLines.push(`用途：${purpose}`);
+  if (detail) messageLines.push(detail);
+  const message = messageLines.join('\n');
   const elicitDisabled = /^(0|off|false|no)$/i.test(String(process.env.MOBAXTERM_ELICIT || '').trim());
   let caps;
   try { caps = server.server.getClientCapabilities?.(); } catch { caps = undefined; }
@@ -147,7 +156,7 @@ async function authorizeAction({ action, detail, userApproved }) {
           method: 'elicitation/create',
           params: {
             mode: 'form',
-            message: `是否授权执行？\n${action}\n${detail}`,
+            message,
             requestedSchema: {
               type: 'object',
               properties: {
@@ -182,7 +191,7 @@ async function authorizeAction({ action, detail, userApproved }) {
       }
       // 立即返回 cancel（<800ms）说明该客户端没有弹窗界面，只是自动回了个取消 → 改走本机系统弹窗
       if (res.action === 'cancel' && elapsed < 800) {
-        const native = await askNativeDialog({ action, detail });
+        const native = await askNativeDialog({ action, purpose, detail });
         if (native) return native;
       }
       const hint = '请用户明确同意后带 userApproved=true 重试。';
@@ -192,7 +201,7 @@ async function authorizeAction({ action, detail, userApproved }) {
       };
     }
   }
-  const native = await askNativeDialog({ action, detail });
+  const native = await askNativeDialog({ action, purpose, detail });
   if (native) return native;
   return {
     approved: false,
@@ -324,6 +333,7 @@ server.registerTool('ssh_exec', {
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
       action: `会话「${session.name}」执行命令${background ? '（后台运行，MCP 会话结束后仍会继续）' : ''}`,
+      purpose: explainCommand(args.command),
       detail: `命令：${args.command}\n原因：${verdict.reasons.join('；')}`,
       userApproved: args.userApproved === true,
     });
@@ -433,6 +443,7 @@ server.registerTool('ssh_upload', {
   };
   const auth = await authorizeAction({
     action: `会话「${session.name}」上传文件`,
+    purpose: explainUpload(args.localPath, args.remotePath),
     detail: `本地：${args.localPath}\n远程：${args.remotePath}`,
     userApproved: args.userApproved === true,
   });
@@ -545,6 +556,7 @@ server.registerTool('ssh_batch_exec', {
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
       action: `${targets.length} 个会话批量执行命令`,
+      purpose: explainCommand(args.command),
       detail: `目标：${targets.map((s) => s.name).join('、')}\n命令：${args.command}\n原因：${verdict.reasons.join('；')}`,
       userApproved: args.userApproved === true,
     });
@@ -705,8 +717,14 @@ server.registerTool('ssh_forward', {
     : direction === 'dynamic'
       ? `SOCKS5 动态转发 -D\n本地监听：127.0.0.1:${localPortShown}\n按客户端请求目标经本会话出站`
       : `本地转发 -L\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}`;
+  const purpose = direction === 'remote'
+    ? '建立远程端口转发：远端主机访问该监听端口时，流量经 SSH 会话转发到你本机的目标端口'
+    : direction === 'dynamic'
+      ? '建立 SOCKS5 代理：本机应用可通过该本地端口经服务器转发网络请求'
+      : '建立本地端口转发：访问本机监听端口等同于经该服务器访问远端目标服务';
   const auth = await authorizeAction({
     action: `会话「${session.name}」建立端口转发${presetName ? `（${presetName}）` : ''}`,
+    purpose,
     detail,
     userApproved: args.userApproved === true,
   });
@@ -766,6 +784,7 @@ server.registerTool('ssh_task', {
     if (!args.taskId) throw new Error('action=kill 需要提供 taskId');
     const auth = await authorizeAction({
       action: `会话「${session.name}」终止后台任务 ${args.taskId}`,
+      purpose: '终止之前通过 ssh_exec(background=true) 启动的远端后台任务进程',
       detail: `将向远端进程发送 TERM（必要时 KILL）信号`,
       userApproved: args.userApproved === true,
     });

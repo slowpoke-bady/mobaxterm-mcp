@@ -56,7 +56,7 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 | **连接复用** | 内置连接池（默认最多 4 条、空闲 5 分钟回收），同一会话重复调用免去重复握手；连接异常自动丢弃重建；`ssh_close` 手动关闭 |
 | **SSH 隧道** | `ssh_forward` 同时支持本地转发（`-L`）、远程转发（`-R`）与 SOCKS5 动态转发（`-D`，本地 SOCKS5 服务端按请求目标出站）；可读取并使用 MobaXterm.ini `[PortForwarding]` 段保存的转发预设；支持 start / list / stop，仅允许回环监听，随进程退出自动关闭 |
 | **命令安全分级** | 白名单制三级：只读查询直接放行；其余一切（含未知命令）需用户授权；危险命令永久拒绝。多行/heredoc/命令替换/shell 控制结构一律需授权 |
-| **授权机制** | 改动操作先请求授权：客户端支持时弹 MCP 弹窗，否则直接弹**本机系统确认框**（Windows MessageBox / macOS 弹窗 / Linux zenity），用户点同意才执行；也支持在对话中明确同意后由 AI 带 `userApproved=true` 重试；无法弹窗时返回「需要授权」不执行；危险命令永不执行 |
+| **授权机制** | 改动操作先请求授权：客户端支持时弹 MCP 弹窗，否则直接弹**本机确认窗口**（Windows 为 Edge/Chrome `--app` 独立窗口，卡片式 HTML 界面并跟随系统浅色/深色模式自动切换，不用 PowerShell；macOS 为系统对话框 / Linux zenity），用户点同意才执行；也支持在对话中明确同意后由 AI 带 `userApproved=true` 重试；无法弹窗时返回「需要授权」不执行；危险命令永不执行 |
 | **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查；超过 5 MB 自动滚动为 `.1`，`action=prune` 可清理旧记录 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
 | **工程化** | Node.js 18+，Windows 原生支持（源码亦可在 macOS / Linux 运行）；57 项自动化测试覆盖解析、解密、安全分级、主机密钥校验、后台任务、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 Windows × Node 18/20/22；打 tag 自动构建 Windows x64 单文件可执行包并发布到 Releases |
@@ -453,8 +453,8 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 **授权方式**：
 
 1. **对话授权（最稳）**：改动操作默认返回 `需要授权=true, 已执行=false` 并列出命令与原因，不执行任何操作；只有你在对话中明确同意后，AI 才能带 `userApproved=true` 重试并执行。带 `userApproved=true` 的请求不再弹窗，直接执行并记入审计（来源 `userApproved`）。
-2. **弹窗授权**：AI 未带 `userApproved` 且客户端声明支持 MCP elicitation 时，服务会发起 MCP 弹窗授权，勾选「授权执行」并 Accept 后才执行；拒绝或取消则不执行。
-3. **本机系统弹窗（兜底）**：客户端不弹窗时——不支持 elicitation、请求失败、或声明支持却在瞬间返回取消（说明客户端没有弹窗界面）——服务会在本机桌面弹出系统确认框：Windows 为 MessageBox（是/否），macOS 为 osascript 对话框（允许/拒绝），Linux 需安装 `zenity`（允许/拒绝）。点同意才执行，拒绝、关闭或超时（默认 60 秒）均不执行。弹窗标题为 `mobaxterm-mcp 授权确认`，内容含会话、命令与判定原因。
+2. **弹窗授权**：AI 未带 `userApproved` 且客户端声明支持 MCP elicitation 时，服务会发起 MCP 弹窗授权，勾选「授权执行」并 Accept 后才执行；拒绝或取消则不执行。弹窗带「用途」说明：远程命令翻译成中文（如 `systemctl restart nginx` → 重启 systemd 服务：nginx），上传文件显示文件大小、类型与内容节选，端口转发说明转发方向与监听地址。
+3. **本机弹窗（兜底）**：客户端不弹窗时——不支持 elicitation、请求失败、或声明支持却在瞬间返回取消（说明客户端没有弹窗界面）——服务会在本机桌面弹出确认窗口。**Windows**：启动本地临时 HTTP 页面（仅监听 `127.0.0.1` 随机端口 + 一次性 token），用 Edge/Chrome 的 `--app` 独立窗口展示横向两栏卡片式授权页（不依赖 PowerShell，不干扰日常浏览器窗口，窗口按主屏工作区自动居中）；页面用 `prefers-color-scheme` **自动跟随系统浅色/深色模式**；展示会话、操作、用途说明、命令或脚本内容节选、路径与判定原因；必须勾选「我已核对以上内容」后「授权执行」按钮才可用，Esc 拒绝、Enter 授权，60 秒无操作自动拒绝并关闭窗口。找不到 Edge/Chrome 时退化为系统默认浏览器标签页；可用 `MOBAXTERM_BROWSER` 指定浏览器可执行文件路径。**macOS** 为 osascript 对话框（允许/拒绝），**Linux** 需安装 `zenity`（允许/拒绝）。
 4. **关闭弹窗**：`MOBAXTERM_ELICIT=off` 关闭 MCP 弹窗，`MOBAXTERM_NATIVE_DIALOG=off` 关闭本机系统弹窗；两者都关闭后只走对话授权 `userApproved`。
 
 **审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / 本地弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写；超过 5 MB 自动滚动为 `.1`（旧备份被覆盖，最多保留一代）。
@@ -487,6 +487,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | `MOBAXTERM_ELICIT` | MCP 客户端弹窗开关：默认 `on`；`off` 关闭 |
 | `MOBAXTERM_NATIVE_DIALOG` | 本机系统确认框开关：默认 `on`；`off` 关闭（无桌面环境自动跳过） |
 | `MOBAXTERM_DIALOG_TIMEOUT_MS` | 本机弹窗等待超时毫秒（默认 60000，范围 5000–300000），超时视为不同意 |
+| `MOBAXTERM_BROWSER` | Windows 授权弹窗使用的浏览器可执行文件路径（默认自动查找 Edge → Chrome → 系统默认浏览器） |
 
 命令行参数：`--ini`、`--key`、`--passphrase`、`--password`、`--agent`、`--timeout`、`--help`。运行 `node src/index.js --help` 查看中文帮助。
 

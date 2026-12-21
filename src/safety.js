@@ -449,6 +449,11 @@ function classifySegment(words) {
   }
 }
 
+// 导出命令分段结果（每段为一条命令的词数组），供 explain.js 生成授权弹窗的用途说明复用。
+export function parseCommandSegments(command) {
+  return parseCommands(String(command ?? '')).cmds;
+}
+
 export function classifyCommand(command) {
   const raw = String(command ?? '');
   const text = raw.trim();

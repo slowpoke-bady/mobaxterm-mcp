@@ -118,6 +118,9 @@ test('MCP 弹窗授权：窗口拒绝则不执行，勾选授权后才继续并�
     assert.equal(popups.length, 1);
     assert.ok(popups[0].params.message.includes('touch /tmp/p2_probe'));
     assert.ok(popups[0].params.message.includes('是否授权执行'));
+    // 弹窗需说明这条命令是干什么的（用途说明）
+    assert.ok(popups[0].params.message.includes('用途：'));
+    assert.ok(popups[0].params.message.includes('创建空文件'));
 
     // 2) 通过弹窗：进入连接阶段（本测试目标端口 1 无法连接，但不应再返回“需要授权”）
     mode = 'accept';

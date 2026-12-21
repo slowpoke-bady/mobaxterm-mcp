@@ -8,7 +8,11 @@ import { HELP_TEXT, discoverIni, loadConfig } from './config.js';
 import { filterSessions, findSession, loadForwards, loadSessions, maskText, publicForward, publicSession } from './sessions.js';
 import { connect, download, exec, listRemote, upload } from './ssh.js';
 import { classifyCommand } from './safety.js';
-import { appendAudit, tailAudit, sanitizeAuditText } from './audit.js';
+import {
+  buildKillCommand, buildListCommand, buildOutputCommand, buildStartCommand, buildStatusCommand,
+  newTaskId, parseKill, parseList, parseStatus,
+} from './tasks.js';
+import { appendAudit, tailAudit, sanitizeAuditText, pruneAudit } from './audit.js';
 import { createPool } from './pool.js';
 import { createForwardManager } from './forward.js';
 import { showNativeConfirm } from './popup.js';
@@ -222,7 +226,14 @@ server.registerTool('list_sessions', {
     if (reveal) return `${head} | ${p.username || '-'}@${p.host || '-'}`;
     return `${head} | 用户名:${p.username ? '有' : '无'}`;
   });
-  const text = [`数量: ${filtered.length} | 已显示明文: ${reveal}`, ...(items.length ? items : ['（无匹配会话）'])].join('\n');
+  // 非 SSH 会话（RDP/Telnet/SFTP 等）只能查看，SSH 类工具无法连接，直接标注避免误用
+  const nonSsh = filtered.filter((s) => s.protocol !== 'ssh').length;
+  const notice = nonSsh > 0 ? `注意: ${nonSsh} 个非ssh会话（rdp/telnet 等）仅可查看，ssh_exec/ssh_task 等工具无法连接` : null;
+  const text = [
+    `数量: ${filtered.length} | 已显示明文: ${reveal}`,
+    ...(items.length ? items : ['（无匹配会话）']),
+    ...(notice ? [notice] : []),
+  ].join('\n');
   return { content: [{ type: 'text', text }] };
 }));
 
@@ -279,20 +290,21 @@ async function mapLimit(items, limit, worker) {
 
 server.registerTool('ssh_exec', {
   title: '执行远程命令',
-  description: '经 SSH 在会话上执行命令。只读白名单命令直接执行；其余命令（含未知/多行/命令替换）需用户授权；危险命令永久拒绝。默认 30 秒超时、输出上限 32KB（timeoutMs/maxBytes 可调）。输出默认遮蔽，reveal=true 显示明文。执行记录写入本地审计日志。',
+  description: '经 SSH 在会话上执行命令。只读白名单命令直接执行；其余命令（含未知/多行/命令替换）需用户授权；危险命令永久拒绝。默认 30 秒超时、输出上限 32KB（timeoutMs/maxBytes 可调）。长任务传 background=true 在远端后台运行（nohup，不受超时限制），立即返回任务 id，用 ssh_task 查询。输出默认遮蔽，reveal=true 显示明文。执行记录写入本地审计日志。',
   inputSchema: z.object({
     session: z.string().describe('会话 id、名称或「组/名」'),
-    command: z.string().describe('单行命令（交互式命令不适用）'),
+    command: z.string().describe('单行命令（交互式命令不适用；后台模式可执行长任务）'),
     timeoutMs: z.number().int().optional().describe('超时毫秒（1000-600000，默认 30000）'),
     maxBytes: z.number().int().optional().describe('stdout/stderr 各自上限字节（1024-10485760，默认 32768）'),
+    background: z.boolean().optional().describe('true 时后台执行（远端 nohup，不受 timeoutMs 限制），立即返回任务 id'),
+    pty: z.boolean().optional().describe('true 时申请伪终端（强制 TTY 的命令可用）；stderr 并入 stdout'),
     reveal: z.boolean().optional().describe('显示未遮蔽输出'),
     userApproved: z.boolean().optional().describe('仅用户已明确同意时传 true；未同意不要传'),
   }),
 }, wrap(async (args) => {
   const session = resolve(args);
   if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
-  const timeoutMs = clampNumber(args.timeoutMs, 1000, 600000, config.timeoutMs);
-  const maxOutputBytes = clampNumber(args.maxBytes, 1024, 10 * 1024 * 1024, config.maxOutputBytes);
+  const background = args.background === true;
 
   const verdict = classifyCommand(args.command);
   const auditBase = {
@@ -301,6 +313,7 @@ server.registerTool('ssh_exec', {
     命令: sanitizeAuditText(args.command, maskText),
     分级: verdict.level,
     原因: verdict.reasons,
+    后台: background,
   };
 
   if (verdict.level === 'deny') {
@@ -310,7 +323,7 @@ server.registerTool('ssh_exec', {
   let approvalSource = '只读白名单';
   if (verdict.level === 'confirm') {
     const auth = await authorizeAction({
-      action: `会话「${session.name}」执行命令`,
+      action: `会话「${session.name}」执行命令${background ? '（后台运行，MCP 会话结束后仍会继续）' : ''}`,
       detail: `命令：${args.command}\n原因：${verdict.reasons.join('；')}`,
       userApproved: args.userApproved === true,
     });
@@ -327,11 +340,46 @@ server.registerTool('ssh_exec', {
     approvalSource = auth.source || '用户授权';
   }
 
+  const timeoutMs = clampNumber(args.timeoutMs, 1000, 600000, config.timeoutMs);
+  const maxOutputBytes = clampNumber(args.maxBytes, 1024, 10 * 1024 * 1024, config.maxOutputBytes);
+  const usePty = args.pty === true;
+
+  // 后台执行：nohup + 远端输出文件，立即返回任务 id（用 ssh_task 查询）
+  if (background) {
+    const taskId = newTaskId();
+    const started = Date.now();
+    let client;
+    try {
+      client = await pool.get(session, config);
+      const result = await exec(client, buildStartCommand(taskId, args.command), { ...config, timeoutMs });
+      const pid = (String(result.stdout).match(/PID=(\d+)/) || [])[1] || null;
+      appendAudit({
+        ...auditBase,
+        决策: '已启动后台任务',
+        授权来源: approvalSource,
+        任务Id: taskId,
+        远端PID: pid,
+        耗时毫秒: Date.now() - started,
+      });
+      return ok({
+        已启动: true,
+        后台: true,
+        任务Id: taskId,
+        远端PID: pid,
+        提示: '用 ssh_task（action=status/output）查询进度与输出；action=kill 可终止。任务输出保存在远端 ~/.mobaxterm-mcp-tasks/。',
+      });
+    } catch (err) {
+      if (client) pool.invalidate(session.id);
+      appendAudit({ ...auditBase, 决策: '执行失败', 授权来源: approvalSource, 错误: err.message, 耗时毫秒: Date.now() - started });
+      throw err;
+    }
+  }
+
   const started = Date.now();
   let client;
   try {
     client = await pool.get(session, config);
-    const result = await exec(client, args.command, { ...config, timeoutMs, maxOutputBytes });
+    const result = await exec(client, args.command, { ...config, timeoutMs, maxOutputBytes, pty: usePty });
     const reveal = Boolean(args.reveal && config.reveal);
     const out = {
       ...result,
@@ -558,13 +606,13 @@ server.registerTool('ssh_batch_exec', {
 
 server.registerTool('ssh_forward', {
   title: 'SSH 端口转发（隧道）',
-  description: 'SSH 端口转发。start 建立隧道：local 等价 -L（本机 127.0.0.1:localPort → remoteHost:remotePort）；remote 等价 -R（远端 127.0.0.1:remotePort → 本机 localHost:localPort，仅回环）。可用 preset 指定 MobaXterm.ini [PortForwarding] 规则（名称或 id），自动匹配会话与端口。建立需授权；list/stop 管理隧道。',
+  description: 'SSH 端口转发。start 建立隧道：local 等价 -L（本机 127.0.0.1:localPort → remoteHost:remotePort）；remote 等价 -R（远端 127.0.0.1:remotePort → 本机 localHost:localPort，仅回环）；dynamic 等价 -D（本地 SOCKS5 服务端，按客户端请求目标经会话出站，需 SOCKS5 客户端连接）。可用 preset 指定 MobaXterm.ini [PortForwarding] 规则（名称或 id），自动匹配会话与端口。建立需授权；list/stop 管理隧道。',
   inputSchema: z.object({
     action: z.enum(['start', 'list', 'stop']).describe('start 建立 / list 查看 / stop 停止'),
-    direction: z.enum(['local', 'remote']).optional().describe('转发方向：local（默认，-L）或 remote（-R）'),
+    direction: z.enum(['local', 'remote', 'dynamic']).optional().describe('转发方向：local（默认，-L）/ remote（-R）/ dynamic（-D，SOCKS5）'),
     preset: z.string().optional().describe('ini [PortForwarding] 预设名称或 id（start 用，自动补全会话与端口）'),
     session: z.string().optional().describe('会话 id/名称/「组/名」；用 preset 时可省'),
-    localPort: z.number().int().optional().describe('local：本机监听端口（0/省略=自动分配）；remote：本机目标端口（必填）'),
+    localPort: z.number().int().optional().describe('local/dynamic：本机监听端口（0/省略=自动分配）；remote：本机目标端口（必填）'),
     localHost: z.string().optional().describe('仅 remote：本机目标主机，默认 127.0.0.1'),
     remoteHost: z.string().optional().describe('仅 local：远端目标主机，默认 127.0.0.1'),
     remoteBindHost: z.string().optional().describe('仅 remote：远端监听地址，默认 127.0.0.1（只允许回环）'),
@@ -645,6 +693,8 @@ server.registerTool('ssh_forward', {
   if (direction === 'remote') {
     if (remotePort == null) throw new Error('远端转发（remote）必须提供 remotePort（远端监听端口）');
     if (localPort == null) throw new Error('远端转发（remote）必须提供 localPort（本地目标端口）');
+  } else if (direction === 'dynamic') {
+    // SOCKS5 动态转发：无需远端目标参数
   } else if (remotePort == null) {
     throw new Error('本地转发（local）必须提供 remotePort（远端目标端口）');
   }
@@ -652,7 +702,9 @@ server.registerTool('ssh_forward', {
   const localPortShown = localPort == null ? 0 : localPort;
   const detail = direction === 'remote'
     ? `远程转发 -R\n远端监听：${remoteBindHost || '127.0.0.1'}:${remotePort}\n本地目标：${localHost || '127.0.0.1'}:${localPort}`
-    : `本地转发 -L\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}`;
+    : direction === 'dynamic'
+      ? `SOCKS5 动态转发 -D\n本地监听：127.0.0.1:${localPortShown}\n按客户端请求目标经本会话出站`
+      : `本地转发 -L\n本地监听：127.0.0.1:${localPortShown}\n远端目标：${remoteHost || '127.0.0.1'}:${remotePort}`;
   const auth = await authorizeAction({
     action: `会话「${session.name}」建立端口转发${presetName ? `（${presetName}）` : ''}`,
     detail,
@@ -668,14 +720,19 @@ server.registerTool('ssh_forward', {
         remoteBindHost: remoteBindHost || '127.0.0.1', remotePort,
         localHost: localHost || '127.0.0.1', localPort,
       })
-    : await forwarder.start({
-        direction: 'local', session, config,
-        localHost: '127.0.0.1', localPort: localPortShown,
-        remoteHost: remoteHost || '127.0.0.1', remotePort,
-      });
+    : direction === 'dynamic'
+      ? await forwarder.start({
+          direction: 'dynamic', session, config,
+          localHost: '127.0.0.1', localPort: localPortShown,
+        })
+      : await forwarder.start({
+          direction: 'local', session, config,
+          localHost: '127.0.0.1', localPort: localPortShown,
+          remoteHost: remoteHost || '127.0.0.1', remotePort,
+        });
   appendAudit({
     工具: 'ssh_forward', 会话: auditSession(session),
-    命令: `forward ${meta.方向} ${meta.方向 === 'remote' ? `${meta.远端监听} -> ${meta.本地目标}` : `${meta.本地监听} -> ${meta.远端目标}`}（隧道 ${meta.id}）`,
+    命令: `forward ${meta.方向} ${meta.方向 === 'remote' ? `${meta.远端监听} -> ${meta.本地目标}` : `${meta.本地监听}（隧道 ${meta.id}）`}`,
     决策: '已执行', 授权来源: auth.source || '用户授权',
   });
   return ok({
@@ -686,6 +743,63 @@ server.registerTool('ssh_forward', {
     说明: meta.方向 === 'remote'
       ? '远程隧道已建立：在远端主机连接「远端监听」地址的流量会经该会话转发到本机「本地目标」。不再使用时调用 ssh_forward action=stop 停止。'
       : '本地隧道已建立：连接本机「本地监听」地址即可经该会话访问「远端目标」。不再使用时调用 ssh_forward action=stop 停止。',
+  });
+}));
+
+server.registerTool('ssh_task', {
+  title: '管理远程后台任务',
+  description: '查询 / 取输出 / 终止由 ssh_exec(background=true) 启动的远程后台任务。任务文件保存在远端 ~/.mobaxterm-mcp-tasks/，服务重启不影响。status 查状态、output 取输出、kill 终止（需授权）、list 列出全部任务。',
+  inputSchema: z.object({
+    session: z.string().describe('会话 id、名称或「组/名」'),
+    action: z.enum(['status', 'output', 'kill', 'list']).describe('操作类型'),
+    taskId: z.string().optional().describe('任务 id（list 时可省略）'),
+    maxBytes: z.number().int().optional().describe('action=output 时从尾部取多少字节（1024-10485760，默认 32768）'),
+    stream: z.enum(['out', 'err']).optional().describe('action=output 时取 stdout（默认）还是 stderr'),
+    userApproved: z.boolean().optional().describe('仅 action=kill 且用户已明确同意时传 true'),
+  }),
+}, wrap(async (args) => {
+  const session = resolve(args);
+  if (session.protocol !== 'ssh') throw new Error(`会话协议为 ${session.protocol}，不是 ssh`);
+  const { action } = args;
+
+  if (action === 'kill') {
+    if (!args.taskId) throw new Error('action=kill 需要提供 taskId');
+    const auth = await authorizeAction({
+      action: `会话「${session.name}」终止后台任务 ${args.taskId}`,
+      detail: `将向远端进程发送 TERM（必要时 KILL）信号`,
+      userApproved: args.userApproved === true,
+    });
+    if (!auth.approved) {
+      appendAudit({ 工具: 'ssh_task', 会话: auditSession(session), 任务Id: args.taskId, 决策: '未授权-未执行' });
+      return ok({ 已执行: false, 需要授权: true, 说明: auth.message });
+    }
+    const client = await pool.get(session, config);
+    const result = await exec(client, buildKillCommand(args.taskId), { ...config });
+    const parsed = parseKill(result.stdout);
+    appendAudit({ 工具: 'ssh_task', 会话: auditSession(session), 任务Id: args.taskId, 决策: '已执行', 结果: parsed.已终止, 授权来源: auth.source || '用户授权' });
+    return ok({ ...parsed, 任务Id: args.taskId });
+  }
+
+  const commandMap = {
+    status: args.taskId ? buildStatusCommand(args.taskId) : null,
+    output: args.taskId ? buildOutputCommand(args.taskId, args.maxBytes, args.stream) : null,
+    list: buildListCommand(),
+  };
+  const command = commandMap[action];
+  if (!command) throw new Error(`action=${action} 需要提供 taskId`);
+
+  const client = await pool.get(session, config);
+  const result = await exec(client, command, { ...config });
+  if (action === 'status') return ok({ 任务Id: args.taskId, ...parseStatus(result.stdout) });
+  if (action === 'list') return ok({ 数量: parseList(result.stdout).length, 任务: parseList(result.stdout) });
+  // output：文本原样返回（受 maxBytes 截取），并附状态便于判断任务是否还在写
+  const status = await exec(client, buildStatusCommand(args.taskId), { ...config });
+  return ok({
+    任务Id: args.taskId,
+    ...parseStatus(status.stdout),
+    流: args.stream === 'err' ? 'stderr' : 'stdout',
+    内容: String(result.stdout),
+    已截取字节: result.truncated ? Number(args.maxBytes) || 32768 : undefined,
   });
 }));
 
@@ -707,12 +821,21 @@ server.registerTool('ssh_close', {
 
 server.registerTool('audit_tail', {
   title: '查看审计日志',
-  description: '查看本地审计日志最近记录（命令已脱敏，不含密码）。',
+  description: '查看本地审计日志最近记录（命令已脱敏，不含密码）；action=prune 可清理旧记录，仅保留最近 keep 条。',
   inputSchema: z.object({
     limit: z.number().int().optional().describe('最近条数（默认 20，上限 500）'),
     decision: z.string().optional().describe('按决策过滤：已执行 / 未授权-未执行 / 拒绝 / 执行失败'),
+    action: z.enum(['tail', 'prune']).optional().describe('tail（默认）查看；prune 清理旧记录只保留最近 keep 条'),
+    keep: z.number().int().optional().describe('action=prune 时保留最近多少条（默认 1000，上限 100000）'),
   }),
-}, wrap((args) => ok(tailAudit({ limit: args.limit, decision: args.decision }))));
+}, wrap((args) => {
+  if (args.action === 'prune') {
+    const result = pruneAudit({ keep: args.keep });
+    appendAudit({ 工具: 'audit_tail', 决策: '已执行', 说明: `审计清理：删除 ${result.已删除} 条` });
+    return ok(result);
+  }
+  return ok(tailAudit({ limit: args.limit, decision: args.decision }));
+}));
 
 server.registerTool('credential_status', {
   title: '检查凭证状态',

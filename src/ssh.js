@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Client } from 'ssh2';
+import { createHostVerifier } from './hostkeys.js';
 
 export const AUTH_HINT = [
   '认证失败。请先调用「检查凭证状态」工具：若提示需要主密码且未配置，再调用「设置主密码」工具输入 MobaXterm 主密码（本地加密保存）。',
@@ -125,17 +126,31 @@ export function connect(session, config) {
           reject(e);
           return;
         }
+        // 主机密钥校验失败（TOFU 指纹不一致或 strict 模式未记录）：给出可操作的修复指引
+        if (/Host denied|host key/i.test(err.message)) {
+          const e = new Error(`主机密钥校验失败：${session.host}:${session.port} 的服务器指纹与已记录的不一致（可能是服务器重装或存在中间人风险），已拒绝连接。`);
+          e.code = 'HOST_KEY_MISMATCH';
+          e.hint = '若确认服务器本身变更（重装系统等），删除 ~/.mobaxterm-mcp/known_hosts 中该主机的记录后重试即可重新记录；若非你本人操作，请先排查网络环境。也可设 MOBAXTERM_HOST_KEY_CHECK=off 临时关闭校验。';
+          reject(e);
+          return;
+        }
         reject(err);
       };
       client.once('ready', onReady);
       client.once('error', onError);
       try {
+        const hostVerifier = createHostVerifier({
+          host: session.host,
+          port: session.port,
+          mode: config.hostKeyCheck === 'off' ? 'off' : (config.hostKeyCheck || 'tofu'),
+        });
         client.connect({
           host: session.host,
           port: session.port,
           username: session.username || undefined,
           readyTimeout: config.timeoutMs,
           keepaliveInterval: 15000,
+          ...(hostVerifier ? { hostVerifier } : {}),
           ...auth,
         });
       } catch (syncErr) {
@@ -150,8 +165,11 @@ export function connect(session, config) {
 export function exec(client, command, config = {}) {
   const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 30000;
   const max = Number(config.maxOutputBytes) > 0 ? Number(config.maxOutputBytes) : 32768;
+  // pty=true 时申请伪终端（交互式/强制 TTY 的命令可用，如 top -b）；pty 模式 stderr 并入 stdout
+  // 注意：ssh2 的 exec(cmd, opts, cb) 在 opts 为 undefined 时会因读取 opts.allowHalfOpen 抛错，必须传对象
+  const execOptions = config.pty ? { pty: { term: 'xterm-256color' } } : {};
   return new Promise((resolve, reject) => {
-    client.exec(command, (err, stream) => {
+    client.exec(command, execOptions, (err, stream) => {
       if (err) return reject(err);
       let stdout = '';
       let stderr = '';

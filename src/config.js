@@ -14,6 +14,7 @@ export const ENV = {
   localRoots: 'MOBAXTERM_LOCAL_ROOTS',
   localExtensions: 'MOBAXTERM_LOCAL_EXTENSIONS',
   auditLog: 'MOBAXTERM_AUDIT_LOG',
+  hostKeyCheck: 'MOBAXTERM_HOST_KEY_CHECK',
 };
 
 
@@ -58,6 +59,10 @@ export function loadConfig(argv = []) {
     reveal: process.env[ENV.reveal] === '1' || process.env[ENV.reveal] === 'true',
     localRoots: splitList(process.env[ENV.localRoots]),
     localExtensions: splitList(process.env[ENV.localExtensions]).map((e) => (e.startsWith('.') ? e : `.${e}`).toLowerCase()),
+    // 主机密钥校验模式：tofu（默认，首次记录指纹、之后不一致拒绝）/ strict（未记录一律拒绝）/ off（关闭）
+    hostKeyCheck: /^(off|strict|tofu)$/i.test(String(process.env[ENV.hostKeyCheck] || '').trim())
+      ? String(process.env[ENV.hostKeyCheck]).trim().toLowerCase()
+      : 'tofu',
     // stdout/stderr 各自默认上限 32KB：兼顾常规输出与 token 消耗，可传 maxBytes 放大
     maxOutputBytes: 32768,
     help: Boolean(cli.help),
@@ -90,7 +95,8 @@ export const HELP_TEXT = `mobaxterm-mcp - MobaXterm 会话与 SSH MCP 服务（�
   ${ENV.timeout}=<毫秒>
   MOBAXTERM_MASTER_PASSWORD=<字符串>   MobaXterm 主密码（用于本地解密已保存的会话密码）
   MOBAXTERM_CREDENTIALS_FILE=<路径>    凭据文件路径（默认 ~/.mobaxterm-mcp/credentials.json）
-  MOBAXTERM_AUDIT_LOG=<路径>           审计日志路径（默认 ~/.mobaxterm-mcp/audit.log）
+  MOBAXTERM_AUDIT_LOG=<路径>           审计日志路径（默认 ~/.mobaxterm-mcp/audit.log，超过 5MB 自动滚动为 .1）
+  MOBAXTERM_HOST_KEY_CHECK=<tofu|strict|off> 主机密钥校验：tofu（默认，首次连接记录指纹，之后不一致拒绝）/ strict（未记录一律拒绝）/ off
   MOBAXTERM_POOL_SIZE=<数字>           连接池最大复用连接数（默认 4）
   MOBAXTERM_POOL_IDLE_MS=<毫秒>        连接池空闲回收时间（默认 300000）
   MOBAXTERM_LOCAL_EXTENSIONS=<扩展名列表>  允许通过 SFTP 上传/下载的本地文件扩展名（如 .log,.txt,.json；不设则不限制）

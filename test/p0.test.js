@@ -145,7 +145,7 @@ function fakeStream() {
 
 test('exec：超过输出上限按字节截断，不产生乱码', async () => {
   const stream = fakeStream();
-  const client = { exec: (cmd, cb) => cb(null, stream) };
+  const client = { exec: (cmd, opts, cb) => cb(null, stream) };
   const p = exec(client, 'x', { timeoutMs: 2000, maxOutputBytes: 4 });
   stream.emit('data', Buffer.from('中文内容', 'utf8')); // 12 字节
   stream.emit('close', 0, null);
@@ -157,7 +157,7 @@ test('exec：超过输出上限按字节截断，不产生乱码', async () => {
 
 test('exec：超时中断并 kill 远端进程，返回 EXEC_TIMEOUT', async () => {
   const stream = fakeStream();
-  const client = { exec: (cmd, cb) => cb(null, stream) };
+  const client = { exec: (cmd, opts, cb) => cb(null, stream) };
   await assert.rejects(
     () => exec(client, 'sleep 999', { timeoutMs: 30 }),
     (err) => err.code === 'EXEC_TIMEOUT' && /超时/.test(err.message) && Boolean(err.hint),

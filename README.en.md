@@ -50,15 +50,16 @@ The AI reaches your MobaXterm sessions through this server, **reusing passwords 
 |---|---|
 | **Session management** | Auto-discovers local `MobaXterm.ini` (portable/ZIP, installer, or copied-on-Mac), parses all SSH sessions and groups; filters by group, protocol, name, host, username, port; hot reload after editing sessions; hosts and usernames masked by default |
 | **Auth & credentials** | Detects whether the MobaXterm master password is needed → verifies locally → stores encrypted and decrypts session passwords automatically; supports MobaXterm v25+, ≤v24, legacy unobfuscated-password format, and plaintext; three key-storage backends (machine-bound / portable / Windows DPAPI) plus encrypted backup export and restore on a new machine; also supports private key / SSH agent / standalone password |
-| **Remote execution** | `ssh_exec` runs remote commands with timeout, output cap and byte-safe truncation; `ssh_batch_exec` runs concurrently across many hosts with per-host results (inspection scenario), one approval covers all targets |
+| **Remote execution** | `ssh_exec` runs remote commands with timeout, output cap and byte-safe truncation; long jobs pass `background=true` to run via nohup on the remote host (no timeout limit), managed with `ssh_task`; `ssh_batch_exec` runs concurrently across many hosts with per-host results (inspection scenario), one approval covers all targets |
+| **Host key verification** | TOFU: the first connection records the server fingerprint into `~/.mobaxterm-mcp/known_hosts`; later mismatches (server reinstall / MITM) are rejected; switch with `MOBAXTERM_HOST_KEY_CHECK` (`strict` / `off`) |
 | **SFTP transfer** | Upload/download support **single files and recursive directories**, plus **resumable transfer** (appends from the transferred offset, skips completed files, disable with `resume=false`); `ssh_list` lists remote directories read-only; local paths restricted to allowed roots with an optional extension whitelist (`MOBAXTERM_LOCAL_EXTENSIONS`) |
 | **Connection reuse** | Built-in connection pool (max 4 connections, 5-minute idle eviction) avoids repeated handshakes; broken connections are dropped and re-established; `ssh_close` closes manually |
-| **SSH tunnels** | `ssh_forward` supports both local forwarding (`-L`) and remote forwarding (`-R`); can list and start forwarding presets saved in `MobaXterm.ini` `[PortForwarding]`; start / list / stop; loopback bind only; closed on process exit |
+| **SSH tunnels** | `ssh_forward` supports local forwarding (`-L`), remote forwarding (`-R`) and SOCKS5 dynamic forwarding (`-D`, local SOCKS5 server routing by client request target); can list and start forwarding presets saved in `MobaXterm.ini` `[PortForwarding]`; start / list / stop; loopback bind only; closed on process exit |
 | **Command safety levels** | Whitelist-based 3 levels: read-only queries run directly; everything else (including unknown commands) requires user approval; dangerous commands are permanently denied. Multiline/heredoc/command substitution/shell control structures always require approval |
 | **Approval flow** | Mutating actions request approval: an MCP popup when the client supports it, otherwise a **native OS confirmation dialog** (Windows MessageBox / macOS dialog / Linux zenity); the action runs only after you approve. Chat approval via `userApproved=true` also works; without any confirmation it returns "approval required" and executes nothing. Dangerous commands are never executed |
-| **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail` |
+| **Audit log** | Every execution, transfer, approval and denial is appended to local JSONL (redacted commands, no passwords or output bodies); query with `audit_tail`; auto-rotates at 5 MB to `.1`; `action=prune` keeps only the newest `keep` entries |
 | **Privacy** | Zero network upload; encrypted master password + separate key file (AES-256-GCM + scrypt + machine binding); plaintext only in memory; masked output by default |
-| **Engineering** | Node.js 18+, native on Windows (source also runs on macOS / Linux); 49 automated tests cover parsing, decryption, safety levels, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI on Windows × Node 18/20/22; pushing a tag auto-builds the Windows x64 standalone executable and publishes it to Releases |
+| **Engineering** | Node.js 18+, native on Windows (source also runs on macOS / Linux); 57 automated tests cover parsing, decryption, safety levels, host key verification, background tasks, pool, resumable transfer, forwarding, credential backends, backup, elicitation and MCP end-to-end; `npm run lint` lightweight checks; GitHub Actions CI on Windows × Node 18/20/22; pushing a tag auto-builds the Windows x64 standalone executable and publishes it to Releases |
 
 ---
 
@@ -390,8 +391,9 @@ Find node with `which node`.
 | Tool | Purpose |
 |---|---|
 | `ssh_test` | Test connectivity and latency |
-| `ssh_exec` | Run a remote command: read-only whitelist runs directly, others need approval, dangerous ones denied; supports `timeoutMs` (1–600 s) / `maxBytes` (1 KB–10 MB) |
+| `ssh_exec` | Run a remote command: read-only whitelist runs directly, others need approval, dangerous ones denied; supports `timeoutMs` (1–600 s) / `maxBytes` (1 KB–10 MB); `background: true` runs via nohup (no timeout limit, returns a task id immediately) |
 | `ssh_batch_exec` | Run one command concurrently across sessions with per-host results; `concurrency` 1–16 (default 4); one approval covers all targets; omitting `sessions` targets all SSH sessions |
+| `ssh_task` | Manage background tasks: `status` / `output` / `kill` (needs approval) / `list`; task files live in remote `~/.mobaxterm-mcp-tasks/` and survive server restarts |
 
 ### File transfer
 
@@ -405,9 +407,9 @@ Find node with `which node`.
 
 | Tool | Purpose |
 |---|---|
-| `ssh_forward` | Port forwarding: local `-L` (`127.0.0.1:port` → session → remote `host:port`) and remote `-R` (listen on remote → local target); `start` (needs approval), `list` (active tunnels + ini presets), `stop` (all if `id` omitted) |
+| `ssh_forward` | Port forwarding: local `-L` (`127.0.0.1:port` → session → remote `host:port`), remote `-R` (listen on remote → local target), dynamic `-D` (`direction:"dynamic"`, local SOCKS5 server, no auth / CONNECT only, outbound via the session per request); `start` (needs approval), `list` (active tunnels + ini presets), `stop` (all if `id` omitted) |
 | `ssh_close` | Close pooled SSH connections (all if `session` omitted) |
-| `audit_tail` | Read recent local audit entries; filter by `limit` and `decision` |
+| `audit_tail` | Read recent local audit entries; filter by `limit` and `decision`; `action:"prune"` trims the log to the newest `keep` entries (default 1000) |
 
 **MobaXterm forwarding presets**: `ssh_forward action=list` also returns rules saved in `MobaXterm.ini` `[PortForwarding]`; start one with `{"action":"start","preset":"<name>"}` — matching session and ports are resolved automatically, and a direct SSH target is used if the rule is not in bookmarks.
 
@@ -427,7 +429,7 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 
 > Default-deny: new commands or new flags never slip through; they just trigger one approval request.
 
-**Timeout & output limits**: `ssh_exec` defaults to 30 s (`timeoutMs` 1000–600000, or `MOBAXTERM_SSH_TIMEOUT`); on timeout it sends `KILL` before closing the channel. `stdout`/`stderr` each capped at 32 KB by default (`maxBytes` 1 KB–10 MB), truncated on byte boundaries without garbled characters, flagged `truncated: true` (with a hint to raise `maxBytes`). Not suitable for interactive commands (`top`, `vim`, `less`). Tool results are compact JSON (no indentation) to reduce token usage.
+**Timeout & output limits**: `ssh_exec` defaults to 30 s (`timeoutMs` 1000–600000, or `MOBAXTERM_SSH_TIMEOUT`); on timeout it sends `KILL` before closing the channel. `stdout`/`stderr` each capped at 32 KB by default (`maxBytes` 1 KB–10 MB), truncated on byte boundaries without garbled characters, flagged `truncated: true` (with a hint to raise `maxBytes`). Not suitable for interactive commands (`top`, `vim`, `less`); commands that require a TTY (e.g. `top -b -n1`) can pass `pty: true` to allocate a pseudo-terminal (stderr merges into stdout). **Long jobs over 10 minutes** (compilation, big-data processing): pass `background: true` — the command runs on the remote host via nohup and a task id is returned immediately; poll progress with `ssh_task`. Tool results are compact JSON (no indentation) to reduce token usage.
 
 **Approval methods**:
 
@@ -448,7 +450,9 @@ Every `ssh_exec` / `ssh_batch_exec` command is statically classified locally (`s
 |---|---|
 | `MOBAXTERM_MASTER_PASSWORD` | MobaXterm master password |
 | `MOBAXTERM_CREDENTIALS_FILE` | Credentials file (default `~/.mobaxterm-mcp/credentials.json`) |
-| `MOBAXTERM_AUDIT_LOG` | Audit log path (default `~/.mobaxterm-mcp/audit.log`) |
+| `MOBAXTERM_AUDIT_LOG` | Audit log path (default `~/.mobaxterm-mcp/audit.log`, auto-rotates to `.1` beyond 5 MB) |
+| `MOBAXTERM_HOST_KEY_CHECK` | Host key verification: `tofu` (default, record fingerprint on first connection, reject on mismatch) / `strict` (reject unrecorded hosts) / `off` |
+| `MOBAXTERM_KNOWN_HOSTS` | Fingerprint store path (default `~/.mobaxterm-mcp/known_hosts`) |
 | `MOBAXTERM_INI_PATH` | Explicit `MobaXterm.ini` path |
 | `MOBAXTERM_SEARCH_PATHS` | Extra search paths (`;` or `:` separated) |
 | `MOBAXTERM_SSH_KEY` / `MOBAXTERM_SSH_PASSPHRASE` | Private key auth |

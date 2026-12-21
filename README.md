@@ -50,15 +50,16 @@ AI 会通过本服务调用 MobaXterm 的会话，**复用你已经保存的密�
 |---|---|
 | **会话管理** | 自动发现本机 `MobaXterm.ini`（便携版/解压版、安装包版、Mac 拷贝版均可），解析全部 SSH 会话与分组；支持按分组、协议、名称、主机、用户名、端口多条件筛选；改了会话可热重载；主机与用户名默认脱敏 |
 | **认证与凭据** | 自动检测是否需要 MobaXterm 主密码 → 本地校验 → 加密保存并自动解密会话密码；兼容 MobaXterm v25+、≤v24、旧版无主密码混淆、明文四种格式；凭据密钥可选三种存储后端（本机绑定 / 可迁移 / Windows DPAPI），支持加密备份导出与换机恢复；也支持私钥 / SSH agent / 独立密码三种传统认证 |
-| **远程执行** | `ssh_exec` 执行远程命令，带超时中断、输出上限、按字节截断不乱码；`ssh_batch_exec` 多台并发执行并逐台汇总（巡检场景），一次授权覆盖全部目标 |
+| **远程执行** | `ssh_exec` 执行远程命令，带超时中断、输出上限、按字节截断不乱码；长任务传 `background=true` 在远端 nohup 后台运行（不受超时限制），`ssh_task` 查状态 / 取输出 / 终止；`ssh_batch_exec` 多台并发执行并逐台汇总（巡检场景），一次授权覆盖全部目标 |
+| **主机密钥校验** | TOFU 机制：首次连接自动记录服务器指纹到 `~/.mobaxterm-mcp/known_hosts`，之后指纹不一致（服务器重装 / 中间人）即拒绝连接；`MOBAXTERM_HOST_KEY_CHECK` 可切 `strict` / `off` |
 | **SFTP 文件传输** | 上传/下载支持**单文件与目录递归**、**断点续传**（按已传字节追加，完整则跳过，`resume=false` 可关）；`ssh_list` 只读列远程目录；本地路径限制在允许目录内，可再按扩展名白名单过滤（`MOBAXTERM_LOCAL_EXTENSIONS`） |
 | **连接复用** | 内置连接池（默认最多 4 条、空闲 5 分钟回收），同一会话重复调用免去重复握手；连接异常自动丢弃重建；`ssh_close` 手动关闭 |
-| **SSH 隧道** | `ssh_forward` 同时支持本地转发（`-L`）与远程转发（`-R`）；可读取并使用 MobaXterm.ini `[PortForwarding]` 段保存的转发预设；支持 start / list / stop，仅允许回环监听，随进程退出自动关闭 |
+| **SSH 隧道** | `ssh_forward` 同时支持本地转发（`-L`）、远程转发（`-R`）与 SOCKS5 动态转发（`-D`，本地 SOCKS5 服务端按请求目标出站）；可读取并使用 MobaXterm.ini `[PortForwarding]` 段保存的转发预设；支持 start / list / stop，仅允许回环监听，随进程退出自动关闭 |
 | **命令安全分级** | 白名单制三级：只读查询直接放行；其余一切（含未知命令）需用户授权；危险命令永久拒绝。多行/heredoc/命令替换/shell 控制结构一律需授权 |
 | **授权机制** | 改动操作先请求授权：客户端支持时弹 MCP 弹窗，否则直接弹**本机系统确认框**（Windows MessageBox / macOS 弹窗 / Linux zenity），用户点同意才执行；也支持在对话中明确同意后由 AI 带 `userApproved=true` 重试；无法弹窗时返回「需要授权」不执行；危险命令永不执行 |
-| **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查 |
+| **审计日志** | 每次执行、上传下载、授权、拒绝都写本地 JSONL（命令脱敏、不含密码与输出正文），`audit_tail` 可查；超过 5 MB 自动滚动为 `.1`，`action=prune` 可清理旧记录 |
 | **隐私保护** | 零联网上传；主密码密文 + 独立密钥文件分离存储（AES-256-GCM + scrypt + 本机绑定）；明文只在内存；输出默认遮蔽 |
-| **工程化** | Node.js 18+，Windows 原生支持（源码亦可在 macOS / Linux 运行）；49 项自动化测试覆盖解析、解密、安全分级、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 Windows × Node 18/20/22；打 tag 自动构建 Windows x64 单文件可执行包并发布到 Releases |
+| **工程化** | Node.js 18+，Windows 原生支持（源码亦可在 macOS / Linux 运行）；57 项自动化测试覆盖解析、解密、安全分级、主机密钥校验、后台任务、连接池、断点续传、转发、凭据后端、备份、弹窗授权与 MCP 端到端；`npm run lint` 轻量检查；GitHub Actions CI 覆盖 Windows × Node 18/20/22；打 tag 自动构建 Windows x64 单文件可执行包并发布到 Releases |
 
 ---
 
@@ -400,7 +401,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 |---|---|
 | `credential_status` | **首次使用先调用**：检查是否需要主密码、是否已配置、可解密条目数、支持的加密版本 |
 | `setup_master_password` | **首次使用第二步**：传入主密码，校验后加密写入；`force=true` 可覆盖 |
-| `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` / `host` / `username` / `port` 筛选；默认紧凑文本（每行 `id \| 组/名 \| 协议:端口`，省 token），`format=json` 返回结构化 |
+| `list_sessions` | 列出会话，可按 `group` / `protocol` / `query` / `host` / `username` / `port` 筛选；默认紧凑文本（每行 `id \| 组/名 \| 协议:端口`，省 token），`format=json` 返回结构化；含非 ssh 会话时末尾标注「仅可查看」 |
 | `get_session` | 按 id / 名称 / `分组/名称` 获取单个会话详情 |
 | `reload_sessions` | 在 MobaXterm 里改了会话后重新加载 ini |
 
@@ -409,8 +410,9 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 | 工具 | 用途 |
 |---|---|
 | `ssh_test` | 测试连通性与延迟，不返回敏感信息 |
-| `ssh_exec` | 执行远程命令：只读白名单直接执行，其余需授权，危险命令拒绝；支持 `timeoutMs`（1–600 秒）/ `maxBytes`（1 KB–10 MB） |
+| `ssh_exec` | 执行远程命令：只读白名单直接执行，其余需授权，危险命令拒绝；支持 `timeoutMs`（1–600 秒）/ `maxBytes`（1 KB–10 MB）；`background: true` 后台执行（nohup，不受超时限制，立即返回任务 id） |
 | `ssh_batch_exec` | 多会话并发执行同一命令并逐台汇总（巡检）；`concurrency` 1–16 默认 4；一次授权覆盖全部目标；`sessions` 省略则对全部 SSH 会话执行 |
+| `ssh_task` | 管理后台任务：`status` 查状态 / `output` 取输出 / `kill` 终止（需授权）/ `list` 列全部；任务保存在远端 `~/.mobaxterm-mcp-tasks/`，服务重启不影响 |
 
 ### 文件传输
 
@@ -424,9 +426,9 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 
 | 工具 | 用途 |
 |---|---|
-| `ssh_forward` | 端口转发：本地转发 `-L`（本机 `127.0.0.1:端口` → 经会话 → 远端 `host:port`）与远程转发 `-R`（远端监听 → 回本机目标）；`action=start` 建立（需授权）、`list` 查看运行中隧道与 ini 预设、`stop` 停止（不传 `id` 停全部） |
+| `ssh_forward` | 端口转发：本地转发 `-L`（本机 `127.0.0.1:端口` → 经会话 → 远端 `host:port`）、远程转发 `-R`（远端监听 → 回本机目标）、动态转发 `-D`（`direction:"dynamic"`，本地 SOCKS5 服务端，无认证仅 CONNECT，按客户端请求目标经会话出站）；`action=start` 建立（需授权）、`list` 查看运行中隧道与 ini 预设、`stop` 停止（不传 `id` 停全部） |
 | `ssh_close` | 关闭连接池中复用的 SSH 连接（不传 `session` 则全部关闭） |
-| `audit_tail` | 查看本地审计日志（已执行 / 未授权-未执行 / 拒绝 / 执行失败），支持 `limit` 与 `decision` 过滤 |
+| `audit_tail` | 查看本地审计日志（已执行 / 未授权-未执行 / 拒绝 / 执行失败），支持 `limit` 与 `decision` 过滤；`action:"prune"` 清理旧记录只保留最近 `keep` 条（默认 1000） |
 
 **MobaXterm 转发预设**：`ssh_forward action=list` 会列出 `MobaXterm.ini` `[PortForwarding]` 段中保存的规则（如 `楼宇经济-nacos`），用 `{"action":"start","preset":"楼宇经济-nacos"}` 即可启动——自动匹配对应会话、端口；会话不在书签时也会按规则中的 SSH 目标直连。预设是本地转发时对应 `-L`。
 
@@ -446,7 +448,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 
 > 白名单策略是「默认拒绝」：新命令或带新参数的命令不会被误放行，只会触发一次授权。
 
-**超时与输出限制**：`ssh_exec` 默认 30 秒超时（可用 `timeoutMs` 覆盖，范围 1000–600000 毫秒；也可用 `MOBAXTERM_SSH_TIMEOUT` 改默认），超时会先发 `KILL` 信号再断开通道；`stdout`/`stderr` 各自默认上限 32 KB（可用 `maxBytes` 覆盖，范围 1 KB–10 MB），按字节截断并标记 `truncated: true`（同时提示可加大 `maxBytes`），不会截出乱码。交互式命令（`top`、`vim`、`less`）不适用。工具返回统一为紧凑 JSON（无缩进），进一步减少 token 消耗。
+**超时与输出限制**：`ssh_exec` 默认 30 秒超时（可用 `timeoutMs` 覆盖，范围 1000–600000 毫秒；也可用 `MOBAXTERM_SSH_TIMEOUT` 改默认），超时会先发 `KILL` 信号再断开通道；`stdout`/`stderr` 各自默认上限 32 KB（可用 `maxBytes` 覆盖，范围 1 KB–10 MB），按字节截断并标记 `truncated: true`（同时提示可加大 `maxBytes`），不会截出乱码。交互式命令（`top`、`vim`、`less`）不适用；需要 TTY 的命令（如 `top -b -n1`、脚本检测终端）可传 `pty: true` 申请伪终端（stderr 并入 stdout）。**超过 10 分钟的长任务**（编译、大数据处理）传 `background: true`：命令在远端以 `nohup` 运行并立即返回任务 id，用 `ssh_task` 查询进度与输出。工具返回统一为紧凑 JSON（无缩进），进一步减少 token 消耗。
 
 **授权方式**：
 
@@ -455,7 +457,7 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 3. **本机系统弹窗（兜底）**：客户端不弹窗时——不支持 elicitation、请求失败、或声明支持却在瞬间返回取消（说明客户端没有弹窗界面）——服务会在本机桌面弹出系统确认框：Windows 为 MessageBox（是/否），macOS 为 osascript 对话框（允许/拒绝），Linux 需安装 `zenity`（允许/拒绝）。点同意才执行，拒绝、关闭或超时（默认 60 秒）均不执行。弹窗标题为 `mobaxterm-mcp 授权确认`，内容含会话、命令与判定原因。
 4. **关闭弹窗**：`MOBAXTERM_ELICIT=off` 关闭 MCP 弹窗，`MOBAXTERM_NATIVE_DIALOG=off` 关闭本机系统弹窗；两者都关闭后只走对话授权 `userApproved`。
 
-**审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / 本地弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写。
+**审计日志**：每次远程执行、上传/下载、授权或拒绝（含被策略直接拒绝的命令）都会追加写入本地 `~/.mobaxterm-mcp/audit.log`（JSONL，一行一条）。记录字段：时间、工具、会话（id/名称/遮蔽后的主机/端口）、命令（脱敏后，`-p密码`/`--password=` 等口令参数已替换为 `***`）、分级、原因、决策（已执行 / 未授权-未执行 / 拒绝 / 执行失败）、授权来源（只读白名单 / elicit弹窗 / 本地弹窗 / userApproved）、退出码、耗时。**不记录任何密码、密钥或输出正文**。用 `audit_tail` 工具或直接查看文件均可；路径可用 `MOBAXTERM_AUDIT_LOG` 覆盖，文件权限限制为仅当前用户可读写；超过 5 MB 自动滚动为 `.1`（旧备份被覆盖，最多保留一代）。
 
 > 上传文件（`ssh_upload`）与建立隧道（`ssh_forward start`）同样属于改动操作，需走上述授权流程。只读查询的管道/串联命令逐段审查，任一段不是只读即降级为「需授权」。
 
@@ -467,7 +469,9 @@ Mac 上命令路径通常是 `/usr/local/bin/node` 或 `brew` 的路径，用 `w
 |---|---|
 | `MOBAXTERM_MASTER_PASSWORD` | MobaXterm 主密码（本地解密已保存密码） |
 | `MOBAXTERM_CREDENTIALS_FILE` | 凭据文件路径（默认 `~/.mobaxterm-mcp/credentials.json`） |
-| `MOBAXTERM_AUDIT_LOG` | 审计日志路径（默认 `~/.mobaxterm-mcp/audit.log`） |
+| `MOBAXTERM_AUDIT_LOG` | 审计日志路径（默认 `~/.mobaxterm-mcp/audit.log`，超过 5 MB 自动滚动为 `.1`） |
+| `MOBAXTERM_HOST_KEY_CHECK` | 主机密钥校验：`tofu`（默认，首连记录指纹、之后不一致拒绝）/ `strict`（未记录一律拒绝）/ `off` |
+| `MOBAXTERM_KNOWN_HOSTS` | 指纹文件路径（默认 `~/.mobaxterm-mcp/known_hosts`） |
 | `MOBAXTERM_INI_PATH` | 显式指定 `MobaXterm.ini` 路径 |
 | `MOBAXTERM_SEARCH_PATHS` | 额外搜索路径（`;` 或 `:` 分隔） |
 | `MOBAXTERM_SSH_KEY` / `MOBAXTERM_SSH_PASSPHRASE` | 私钥认证 |
